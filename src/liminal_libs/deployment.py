@@ -1,16 +1,16 @@
 """D61. Process policy for servers. A native application never calls start_serving.
 
-A server must opt into desktop AND prove a local seat. Neither a loopback
-listener nor an absence of known tunnels proves that the operator is present.
-See docs/hosted.md for the checks and what they cannot prove.
+The user's rule (2026-12-12, "opt-in + inferred", matching Xiu's Rust side): a
+server is desktop when LIMINAL_DEPLOYMENT is unset or exactly "desktop" and
+nothing infers hosted: a listener off loopback, a Login scope that is not local,
+or an outside front's forwarding headers (web._observe_front). Any other value
+of the setting is hosted. See docs/hosted.md.
 """
 from __future__ import annotations
 
 import logging
 import os
-import sys
 import threading
-from pathlib import Path
 from typing import Literal
 
 Mode = Literal["desktop", "hosted"]
@@ -49,74 +49,6 @@ def check_setting(name: str, value):
     return value
 
 
-def _linux_seat(folder: Path, uid: int) -> bool:
-    # logind's session files, never XDG_* supplied by the caller.
-    for path in folder.iterdir():
-        try:
-            fields = dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
-        except FileNotFoundError:  # a session just ended
-            continue
-        if (fields.get("UID") == str(uid) and fields.get("SEAT")
-                and fields.get("ACTIVE") == "1" and fields.get("REMOTE") == "0"):
-            return True
-    return False
-
-
-def _windows_console() -> bool:
-    import ctypes
-    from ctypes import wintypes
-    from .logbook import winacl
-
-    kernel = ctypes.WinDLL("kernel32")
-    user = ctypes.WinDLL("user32")
-    kernel.WTSGetActiveConsoleSessionId.restype = wintypes.DWORD
-    active = kernel.WTSGetActiveConsoleSessionId()
-    session = wintypes.DWORD()
-    if (active in (0, 0xFFFFFFFF)
-            or not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or session.value != active):
-        return False
-    user.GetShellWindow.restype = wintypes.HWND
-    user.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-    shell = user.GetShellWindow()
-    pid = wintypes.DWORD()
-    return bool(shell and user.GetWindowThreadProcessId(shell, ctypes.byref(pid))
-                and winacl.process_sid(pid.value) == winacl.user_sid())
-
-
-def _local_presence() -> bool:
-    if sys.platform == "win32":
-        return _windows_console()
-    return sys.platform.startswith("linux") and _linux_seat(Path("/run/systemd/sessions"), os.geteuid())
-
-
-_PROXIES = frozenset({"socat", "ssh", "autossh", "plink", "cloudflared", "ngrok", "tailscale", "tailscaled",
-                      "tailscale-ipn", "caddy", "nginx", "haproxy", "frpc", "stunnel", "traefik"})
-_REMOTE_ENV = frozenset({"SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "TUNNEL_TOKEN", "NGROK_AUTHTOKEN",
-                         "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
-
-
-def _programs() -> set[str]:
-    if sys.platform == "win32":
-        from .resources import WindowsProbe
-
-        return {exe.lower().removesuffix(".exe") for _, _, _, exe in WindowsProbe()._snapshot()}
-    names = set()
-    for path in Path("/proc").iterdir():
-        if path.name.isdecimal():
-            try:
-                names.add((path / "comm").read_text(errors="replace").strip().lower())
-            except (FileNotFoundError, ProcessLookupError):
-                continue
-    return names
-
-
-def _tunnel() -> bool:
-    if any(name.upper() in _REMOTE_ENV and value for name, value in os.environ.items()):
-        return True
-    names = _programs()
-    return not names or bool(_PROXIES.intersection(names))
-
-
 def _euid() -> int | None:
     return os.geteuid() if hasattr(os, "geteuid") else None
 
@@ -139,12 +71,8 @@ def start_serving(*, address: str, scope_kind: str = "local", log=None) -> Mode:
         if scope_kind != "local" or not loopback(address):
             _mode = "hosted"
         elif previous is None:
-            try:
-                local = (os.environ.get("LIMINAL_DEPLOYMENT") == "desktop"
-                         and _local_presence() and not _tunnel())
-            except (OSError, ValueError, AttributeError):
-                local = False
-            _mode = "desktop" if local else "hosted"
+            setting = os.environ.get("LIMINAL_DEPLOYMENT")
+            _mode = "desktop" if setting is None or setting == "desktop" else "hosted"
         current = _mode
     if previous != current or log is not None:
         _log(f"serving clients in {current} mode")

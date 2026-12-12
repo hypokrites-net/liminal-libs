@@ -12,32 +12,27 @@ login held by another app. The app frame and `web.Server` check again before
 binding. Root is refused even for a loopback server. Native applications skip
 server startup entirely and keep the launching account's permissions.
 
-The process reads `LIMINAL_DEPLOYMENT` once. Set it to `hosted` for a service.
-Missing, empty and unknown values select hosted too. Serving in desktop mode
-requires all of the following.
+The process reads `LIMINAL_DEPLOYMENT` once. The user's rule (D61,
+2026-12-12, "opt-in + inferred", as Xiu's Rust side reads it):
 
-* The operator explicitly selected `desktop`, Login is local, and every listener
-  binds a numeric loopback address. Hostnames and wildcard binds fail closed.
-* On Linux, logind reports an active local seat for the effective UID. On
-  Windows, the process runs in the active console session and the shell window
-  belongs to the same account. Missing proof selects hosted.
-* No SSH session, tunnel token or proxy environment indicator is set.
-  `deployment._REMOTE_ENV` lists the names, matched without regard to case.
-  No known tunnel or proxy appears in the process snapshot. See
-  `deployment._PROXIES` for the exact executable names, including ssh, socat,
-  cloudflared, ngrok, tailscaled and Caddy. An unavailable snapshot fails closed.
+* Unset or exactly `desktop`: desktop, unless something infers hosted.
+* Any other value, empty, `hosted`, a different case or spacing: hosted.
+* Inferred hosted: a listener on anything but a numeric loopback address
+  (hostnames and wildcard binds fail closed), a Login scope that is not local,
+  or an outside front's forwarding headers on any request (below).
 
-The checks are deliberately conservative. An unrelated proxy or SSH client
-can select hosted. A renamed or later unmarked TCP relay can evade detection.
-Never expose the desktop listener through a tunnel. Treat the probes as
-evidence of hosting, never as proof that an external front is authentic.
+Set `LIMINAL_DEPLOYMENT=hosted` for every service that serves other people.
+Tunnels and remote shells (Tailscale, SSH) are not hosting evidence by
+themselves: never expose a desktop listener through one.
 
-`X-Liminal-Front`, `Forwarded`, any `X-Forwarded-*`, `Via`, `X-Real-IP` or
-`CF-Connecting-IP`, even empty, switches the process to hosted until restart.
-The switch precedes any cached peer check. An untrusted sender can cause this
-loss of availability. The local-only gate returns 403, including for marked
-app-to-app forwards. A hosted receiver needs a separate authenticated ingress.
-Do not strip the mark to get past the gate.
+`Forwarded`, any `X-Forwarded-*`, `Via`, `X-Real-IP` or `CF-Connecting-IP`,
+even empty, switches the process to hosted until restart. The switch precedes
+any cached peer check. An untrusted sender can cause this loss of availability.
+Liminal's own mark, `X-Liminal-Front`, which `apps.binding.forward` sets on
+every linked-app request, does not switch the mode: the receiver serves it, but
+`this_account` and `from_this_machine` are false for it, because the socket
+names the forwarding app, never the browser's account. A hosted receiver needs
+a separate authenticated ingress.
 
 Read `deployment.mode()` or `deployment.hosted()` at each decision. Pages receive
 `deployment` in `/api/app` and `/api/ui`. The theme exposes it as

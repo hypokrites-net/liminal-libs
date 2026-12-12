@@ -373,9 +373,15 @@ def _codings(handler) -> list[str]:
             if c.strip()]
 
 
+# What an outside front writes (Caddy, nginx, tunnels): hosting evidence. Liminal's own mark
+# (FRONT_HEADER, set by apps.binding.forward on every linked-app request) is not: it only says the
+# account cannot be checked on this socket (this_account), so app links keep a desktop app desktop.
+_HOSTING_NAMES = _FRONT_NAMES - {FRONT_HEADER.lower()}
+
+
 def _observe_front(handler) -> None:
     headers = getattr(handler, "headers", {})
-    if any(name.lower() in _FRONT_NAMES or name.lower().startswith("x-forwarded-") for name in headers):
+    if any(name.lower() in _HOSTING_NAMES or name.lower().startswith("x-forwarded-") for name in headers):
         deployment.front_seen()
 
 
@@ -446,8 +452,8 @@ def this_account(handler) -> bool:
     """Whether the request came directly from this process's OS account. A front's own socket can only
     identify the front. Check the request before consulting the ownership cached for the connection."""
     _observe_front(handler)
-    if deployment.hosted():
-        return False
+    if deployment.hosted() or getattr(handler, "headers", {}).get(FRONT_HEADER) is not None:
+        return False  # a linked app's request: its socket names the app, never the browser's account
     conn = getattr(handler, "connection", None)
     if conn is None or not hasattr(conn, "getsockname"):
         return False

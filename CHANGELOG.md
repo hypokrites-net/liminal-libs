@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.121.1 (2026-12-12)
+
+D61 deployment mode by the user's rule, "opt-in + inferred" (as Xiu reads it), and linked apps kept working.
+
+- A server is desktop when `LIMINAL_DEPLOYMENT` is unset or exactly `desktop` and nothing infers hosted (a listener
+  off loopback, a non-local Login scope, an outside front's forwarding headers). Any other value is hosted. The
+  console-seat and tunnel probes of 1.121.0 are gone: the boot-time platform, the WSL apps and Tailscale setups
+  stay desktop.
+- Liminal's own `X-Liminal-Front` mark (every linked-app request) no longer latches hosted: 1.121.0 turned the
+  first linked request into a 403 until restart. `this_account` and `from_this_machine` stay false for marked
+  requests, checked per request before the connection's cached owner.
+
 ## 1.121.0 (2026-12-12)
 
 T125b adds D61 guards for processes serving clients. See [hosted mode](docs/hosted.md) for startup and migration.

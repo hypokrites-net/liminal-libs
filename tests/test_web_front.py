@@ -208,7 +208,8 @@ def test_a_cached_owner_cannot_vouch_for_a_forwarded_request(monkeypatch, name):
     assert not web.this_account(handler)
     assert not web.from_this_machine(handler)
     del handler.headers[name]
-    assert not web.from_this_machine(handler)  # D61: the server stays hosted until restart
+    # D61: an outside front's word latches hosted until restart; Liminal's own linked-app mark does not (1.121.1).
+    assert web.from_this_machine(handler) is (name == web.FRONT_HEADER)
 
 
 @pytest.mark.usefixtures("no_outside")
@@ -244,7 +245,8 @@ class _Holds(App):
 
 @pytest.mark.usefixtures("no_outside")
 def test_a_login_an_app_holds_is_asked_only_until_a_front_is_seen(monkeypatch):
-    """The first forwarded request and every later request are refused before reaching the held login."""
+    """A linked app's marked request reaches the held login as someone not at this machine (1.121.1: the mark no
+    longer latches hosted); an outside front's word is refused, then every later request until restart."""
     from liminal_libs.apps.app import make_handler
 
     app = _Holds(log=lambda m: None)
@@ -262,7 +264,13 @@ def test_a_login_an_app_holds_is_asked_only_until_a_front_is_seen(monkeypatch):
     assert sent.call_args.args[1] == {"here": True, "peer": "127.0.0.1", "https": False}
     request.headers[web.FRONT_HEADER] = "1"
     request.do_GET()
+    assert sent.call_args.args[1]["here"] is False and refused.call_count == 0
     del request.headers[web.FRONT_HEADER]
     request.do_GET()
-    assert sent.call_count == 1
+    assert sent.call_args.args[1]["here"] is True
+    request.headers["X-Forwarded-For"] = "198.51.100.7"
+    request.do_GET()
+    del request.headers["X-Forwarded-For"]
+    request.do_GET()
+    assert sent.call_count == 3
     assert [call.args[1] for call in refused.call_args_list] == [403, 403]

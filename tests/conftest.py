@@ -290,8 +290,6 @@ def serving_process(monkeypatch):
     monkeypatch.setattr(deployment, "_mode", None)
     monkeypatch.setattr(deployment, "_log", lambda message: None)
     monkeypatch.setattr(deployment, "_euid", lambda: 1000)
-    monkeypatch.setattr(deployment, "_local_presence", lambda: True)
-    monkeypatch.setattr(deployment, "_programs", lambda: {"python"})
 
 
 # What a test's stand-in environment holds at its start (USERNAME: getpass.getuser reads it, a login's user)

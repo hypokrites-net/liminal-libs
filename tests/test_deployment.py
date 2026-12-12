@@ -13,15 +13,29 @@ pytestmark = pytest.mark.usefixtures("no_outside")
 LOCAL = "127.0.0.1"
 
 
-@pytest.mark.parametrize("value", [None, "", "unknown", "HOSTED", "desktop ", "hosted"])
-def test_servers_require_positive_opt_in(value, monkeypatch):
+@pytest.mark.parametrize("value", [None, "desktop"])
+def test_desktop_unless_the_setting_names_another_mode(value, monkeypatch):
+    # The user's rule (D61, 2026-12-12): opt-in + inferred, as Xiu's Rust side reads it.
     if value is None:
-        monkeypatch.delenv("LIMINAL_DEPLOYMENT")
+        monkeypatch.delenv("LIMINAL_DEPLOYMENT", raising=False)
     else:
         monkeypatch.setenv("LIMINAL_DEPLOYMENT", value)
+    assert deployment.start_serving(address=LOCAL) == "desktop"
+
+
+@pytest.mark.parametrize("value", ["", "unknown", "HOSTED", "desktop ", "Desktop", "hosted"])
+def test_any_other_setting_is_hosted_and_read_once(value, monkeypatch):
+    monkeypatch.setenv("LIMINAL_DEPLOYMENT", value)
     assert deployment.start_serving(address=LOCAL) == "hosted"
     monkeypatch.setenv("LIMINAL_DEPLOYMENT", "desktop")
     assert deployment.start_serving(address=LOCAL) == "hosted"
+
+
+def test_tunnels_and_remote_shells_are_not_hosting_evidence(monkeypatch):
+    # The user's answer: a remote path such as Tailscale or SSH does not by itself make a server hosted.
+    for name in ("SSH_CONNECTION", "TUNNEL_TOKEN", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, "present")
+    assert deployment.start_serving(address=LOCAL) == "desktop"
 
 
 def test_native_root_is_unaffected_but_never_serves(monkeypatch):
@@ -53,32 +67,7 @@ def test_domain_login_overrides_desktop_before_binding(monkeypatch):
     assert deployment.hosted()
 
 
-@pytest.mark.parametrize("probe", [False, OSError("unavailable")])
-def test_desktop_needs_proof_even_when_explicit(probe, monkeypatch):
-    monkeypatch.setattr(deployment, "_local_presence", Mock(side_effect=[probe]))
-    assert deployment.start_serving(address=LOCAL) == "hosted"
-
-
-def test_logind_needs_an_active_local_seat_of_the_same_account(tmp_path):
-    path = tmp_path / "1"
-    for row in ("UID=99", "SEAT=", "REMOTE=1", "ACTIVE=0", ""):
-        path.write_text(f"UID=1000\nSEAT=seat0\nACTIVE=1\nREMOTE=0\n{row}\n")
-        assert deployment._linux_seat(tmp_path, 1000) is (not row)
-
-
-@pytest.mark.parametrize("program", ["ssh", "socat", "tailscaled", "ngrok", "cloudflared", "caddy", "nginx", None])
-def test_known_unmarked_front_or_missing_process_snapshot(program, monkeypatch):
-    monkeypatch.setattr(deployment, "_programs", lambda: {program} if program else set())
-    assert deployment.start_serving(address=LOCAL) == "hosted"
-
-
-@pytest.mark.parametrize("name", ["SSH_CONNECTION", "SSH_CLIENT", "TUNNEL_TOKEN", "https_proxy"])
-def test_tunnel_environment(name, monkeypatch):
-    monkeypatch.setenv(name, "present")
-    assert deployment.start_serving(address=LOCAL) == "hosted"
-
-
-@pytest.mark.parametrize("mark", ["X-Liminal-Front", "X-Forwarded-For", "Forwarded", "x-forwarded-host", "Via"])
+@pytest.mark.parametrize("mark", ["X-Forwarded-For", "Forwarded", "x-forwarded-host", "Via"])
 def test_front_latches_over_a_cached_owner_until_restart(mark, monkeypatch):
     log = []
     assert deployment.start_serving(address=LOCAL, log=log.append) == "desktop"
@@ -101,6 +90,23 @@ def test_front_latches_over_a_cached_owner_until_restart(mark, monkeypatch):
     assert refused.call_count == 2 and peer.call_count == 1
     assert "desktop" in log[0] and "hosted" in log[-1]
     assert deployment.start_serving(address=LOCAL) == "hosted"
+
+
+def test_a_linked_apps_own_mark_keeps_desktop_but_never_names_the_account(monkeypatch):
+    # apps.binding.forward marks every linked-app request (T124a). The receiver stays desktop and
+    # serves it, but the socket names the forwarding app, never the browser's account.
+    assert deployment.start_serving(address=LOCAL) == "desktop"
+    conn = Mock()
+    conn.getsockname.return_value = conn.getpeername.return_value = (LOCAL, 8765)
+    monkeypatch.setattr(peers, "same_account", Mock(return_value=True))
+    monkeypatch.setattr(web, "refuse", Mock())
+    handler = SimpleNamespace(headers={"Host": LOCAL, web.FRONT_HEADER: "1"},
+                              client_address=(LOCAL, 8765), connection=conn)
+    assert web.local_only(handler) and web.handed_on(handler)
+    assert not web.this_account(handler) and not web.from_this_machine(handler)
+    assert not deployment.hosted()
+    del handler.headers[web.FRONT_HEADER]
+    assert web.this_account(handler) and web.from_this_machine(handler)
 
 
 def test_hosted_without_a_mark_never_probes_and_mode_is_reported(monkeypatch):
