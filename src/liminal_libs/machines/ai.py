@@ -560,6 +560,13 @@ class Run:
         self.home: tuple | None = None  # (the variables it was worked out from, its folder): `home`, worked out once
 
 
+def _secrets(run: Run) -> list[str]:
+    """Values to mask for this request. A hosted vault's values must not live on a shared plugin."""
+    if deployment.hosted():
+        return authorization.request_cache().setdefault((run, "secrets"), [])
+    return run.secrets
+
+
 class AiPlugin(MachinePlugin):
     """An AI plugin of the platform: a model server's or a harness's (their bases: ModelServer, Harness). A subclass
     sets `name`, `title`, `about`, `order`, `ICON`, `apis`, `GROUP` and `LIBS_FLOOR`, says what Install brings and what
@@ -738,12 +745,6 @@ class AiPlugin(MachinePlugin):
         if is_secret(variable):
             self._keep_secret(value)
 
-    def _secrets(self) -> list[str]:
-        """Values to mask for this request. A hosted vault's values must not live on a shared plugin."""
-        if deployment.hosted():
-            return authorization.request_cache().setdefault((self._rt, "secrets"), [])
-        return self._rt.secrets
-
     def _keep_secret(self, value) -> None:
         """A secret's value remembered (SECRETS_KEPT at most), to be taken out of every word said (`_scrubbed`)."""
         if not isinstance(value, str) or len(value) < 4:
@@ -752,7 +753,7 @@ class AiPlugin(MachinePlugin):
 
         redact.register(value)  # (and masked in every record of the process: the T37 review's security M1)
         with self._rt.lock:
-            secrets = self._secrets()
+            secrets = _secrets(self._rt)
             if value not in secrets:
                 secrets.append(value)
                 del secrets[:-SECRETS_KEPT]
@@ -761,7 +762,7 @@ class AiPlugin(MachinePlugin):
         """`text` with every secret this plugin read or kept through its login, or gave a streamed command, taken
         out."""
         with self._rt.lock:
-            values = sorted(self._secrets(), key=len, reverse=True)
+            values = sorted(_secrets(self._rt), key=len, reverse=True)
         for value in values:
             text = text.replace(value, HIDDEN)
         return text
