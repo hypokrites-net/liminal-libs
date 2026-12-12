@@ -4,8 +4,8 @@ hands an ask from any program on this PC to a plugin's hook, so the two AI bases
 the choice Use… keeps and the window Open… starts. A model server's: its install and its removal, an instance added,
 changed or removed, its key kept or forgotten, its sharing, its start, its stop, its start at boot, and a prompt sent
 to it. Another plugin's ask of one is refused, and so is an ask that names no one: nothing is kept, started or sent.
-The page's ask reaches the plugin as before. Their reads are answered to anyone, a model server's two services among
-them (serving and models_of, which a harness asks through the platform), and a harness asked by another plugin asks
+These audience tests use a desktop admin for protected hooks. Reads and services keep their audiences within that
+authorization (serving and models_of, which a harness asks through the platform), and a harness asked by another plugin asks
 the model server as itself. A plugin that adds changes of its own names those alone: the base's stay.
 
 Asked through the library's own App (its ask names who asks as the platform's does), over the bases' own stand-ins
@@ -29,7 +29,7 @@ from test_modelserver import Server, boot, kept_json, world  # noqa: F401 - a mo
 
 pytestmark = pytest.mark.usefixtures("no_outside")
 
-# each base's hooks, every one of them named: a change only its page asks, or a read anyone asks
+# Each base's audience rules, independent of D61's additional authorization.
 HARNESS_CHANGES = ("install", "uninstall", "use", "open")
 HARNESS_READS = ("present", "status", "refresh", "command", "ask_models")
 SERVER_CHANGES = ("install", "uninstall", "add_instance", "change_instance", "remove_instance", "set_key",
@@ -51,8 +51,7 @@ class Neighbour(MachinePlugin):
 
 class Serves(MachinePlugin):
     """A model server as a harness asks it through the app: what test_harness's llama.cpp says it serves (its instance
-    gpu, keyed), and who asked. A harness asks in the platform's form, the arguments as one list, which the library's
-    own App hands on as one argument."""
+    gpu, keyed), and who asked. The library's App takes the hook's arguments separately."""
 
     name, title = "llamacpp", "llama.cpp"
     HOOKS = (*MachinePlugin.HOOKS, "serving", "models_of")
@@ -65,11 +64,13 @@ class Serves(MachinePlugin):
 
     def serving(self, name=""):
         """What it serves: its instances, as a model server's plugin says them."""
+        assert name == ""
         self.asked.append((asking.asker(), "serving"))
         return served()["llamacpp"]
 
     def models_of(self, name):
         """One instance's models, asked now."""
+        assert name == "gpu"
         self.asked.append((asking.asker(), "models_of"))
         return {"said": "llama.cpp / gpu lists 1 model", "ok": True, "asked": "",
                 "models": [{"id": MODEL, "context": 32768, "tools": True}]}
@@ -247,6 +248,7 @@ def test_another_plugin_or_no_one_asking_a_model_servers_change_runs_nothing_and
     assert app.from_page("tool", "stop", "one")["ok"] and child.stops == 1 and not child.alive
 
 
+@pytest.mark.usefixtures("hook_admin")
 def test_a_plugin_names_only_the_changes_it_adds_and_the_bases_stay(world):
     assert internal.page_only(Extends) == (*HARNESS_CHANGES, "extension_install")  # said again: each name once
     assert set(internal.page_only(Quiet)) == set(HARNESS_CHANGES)  # a subclass takes back nothing its base says

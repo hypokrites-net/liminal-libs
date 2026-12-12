@@ -469,6 +469,9 @@ class Endpoint:
         headers = _merged(self._headers, {"Accept": self._accept or accept or "application/json"},
                           {"Content-Type": "application/json"} if body is not None else {},
                           {"Authorization": f"Bearer {self._key}"} if self._key else {})
+        if deployment.hosted() and self._transport is not _OWN:
+            # Never send through an unpinned transport or turn a stand-in into a real request.
+            raise egress.UnsafeURL("custom model server transports are unavailable in hosted mode")
         if deadline is not None and self._transport is _OWN:
             return _OWN(method, url, headers, body, wait, stream, deadline=deadline)
         return self._transport(method, url, headers, body, wait, stream)
@@ -1000,18 +1003,20 @@ def requests_transport(method: str, url: str, headers: Mapping[str, str], body: 
     not found is said as one (requests' ConnectionError, as before), even once the deadline has passed."""
     import requests
 
-    if deployment.hosted():
-        egress.http_target(url)
-    session = _session()
+    session = None if deployment.hosted() else _session()
     watch: _Watch | None = None
     try:
-        request = session.prepare_request(requests.Request(method, url, headers=dict(headers), data=body))
         seconds = (None if stream else 2 * float(timeout)) if deadline is None else float(deadline)
         watch = None if seconds is None else _Watch(seconds)
         sending = _WATCH.set(watch)
         try:
-            response = session.get_adapter(url).send(request, stream=True, timeout=timeout, verify=True, cert=None,
-                                                     proxies={})
+            if session is None:
+                # safe_fetch uses the public watched adapter. Keep the deadline and bounded raw reads.
+                response = egress.safe_fetch(url, method=method, headers=headers, data=body, timeout=timeout, stream=True)
+            else:
+                request = session.prepare_request(requests.Request(method, url, headers=dict(headers), data=body))
+                response = session.get_adapter(url).send(request, stream=True, timeout=timeout, verify=True, cert=None,
+                                                         proxies={})
         finally:
             _WATCH.reset(sending)
         if watch is not None and watch.fired:  # its time was up as its answer came: cut off all the same
@@ -1025,7 +1030,8 @@ def requests_transport(method: str, url: str, headers: Mapping[str, str], body: 
             if watch is not None:
                 watch.stop()
         finally:
-            session.close()
+            if session is not None:
+                session.close()
         if cut and not isinstance(e, Overdue):
             raise Overdue(watch.seconds) from None
         raise
@@ -1036,7 +1042,8 @@ def requests_transport(method: str, url: str, headers: Mapping[str, str], body: 
                 watch.stop()
             response.close()
         finally:
-            session.close()
+            if session is not None:
+                session.close()
 
     return Reply(response.status_code, dict(response.headers), _pieces(response.raw, piece, watch), close)
 

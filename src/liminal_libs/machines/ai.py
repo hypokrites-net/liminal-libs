@@ -17,7 +17,7 @@ to remove. The base gives the rest:
   (`accept_licence`), Cancel answered as nothing installed (what was downloaded said kept only where it is), a detach
   cancelling it as the page's Cancel does. Uninstall asked twice (`accept_removal`); with nothing installed, the same
   hook forgets what a cancel kept in downloads/ (Forget the download…, confirmed once). Refresh, a read. Every refusal
-  comes before the first line of the job and in words; no administrator is ever asked.
+  comes before the first line of the job and in words. D61 requires a verified admin at dispatch.
 - Its folder, `home`: <the platform's folder>/ai/<name> (app/, models/, logs/, run/, downloads/, config/), on this
   system's own disk: one on another system's drive (mounts.foreign) is that system's, so the status says so and
   Install refuses. One layout for every install: the software in app/<pin>/ and app/CURRENT, one line naming the
@@ -59,7 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping
 
-from .. import instances, layout, mounts
+from .. import deployment, instances, layout, mounts
 from ..apps import authorization
 from ..child_env import require_desktop
 from ..instances import _stem
@@ -468,6 +468,10 @@ def _steady(read: Callable) -> Callable:
     `_fallen`, valid with a problem in words; what it said is noted once it is whole (AiPlugin._said)."""
     @functools.wraps(read)
     def status(self, *args, **kwargs):
+        # A direct draw can reach a subclass's host probes even before base_status.
+        # Keep this outside the fallback, which would inspect the installation again.
+        if deployment.hosted():
+            return self.not_here_status("AI host status is unavailable in hosted mode", tables=[], forms=[], actions=[])
         try:
             out = read(self, *args, **kwargs)
         except Exception as e:  # noqa: BLE001 - one read that failed is a problem said, never the plugin taken off
@@ -571,6 +575,8 @@ class AiPlugin(MachinePlugin):
     CANCEL_HOOKS = ("install",)  # a job the page may ask to stop (liminal-platform 0.31.0's Cancel)
     # never "instances": that hook is Docker's (a model server listed there would be taken for a Docker engine)
     HOOKS = (*MachinePlugin.HOOKS, "refresh", "install", "uninstall")
+    # Status discovers installations and inspects the host. Refresh may also run the program.
+    SPAWNS_USER_PROGRAM_HOOKS = ("status", "refresh")
     # What it says of the interface it shares (the contract's words of liminal-libs 1.63.0, read by name by the Internal
     # API tab; nothing reads them before it): its reads beside its bases'
     READ_HOOKS = ("refresh",)
@@ -716,9 +722,10 @@ class AiPlugin(MachinePlugin):
         return f"{_stem(STEM + self.name)}_{_stem(word)}"
 
     def _login(self):
-        """The login it keeps its pairs through: the platform's, lent attached or not; without one, the environment's
-        (the given environment's alone when an Outside gives one: a test's; else this process's over the user's
-        saved variables)."""
+        """Hosted requests use only the request vault. Desktop uses the login the platform lends, falling back
+        to the Outside's environment or this process's over the user's saved variables."""
+        if deployment.hosted():
+            return self.held_login()
         login = self.login
         if login is not None:
             return login
@@ -731,6 +738,12 @@ class AiPlugin(MachinePlugin):
         if is_secret(variable):
             self._keep_secret(value)
 
+    def _secrets(self) -> list[str]:
+        """Values to mask for this request. A hosted vault's values must not live on a shared plugin."""
+        if deployment.hosted():
+            return authorization.request_cache().setdefault((self._rt, "secrets"), [])
+        return self._rt.secrets
+
     def _keep_secret(self, value) -> None:
         """A secret's value remembered (SECRETS_KEPT at most), to be taken out of every word said (`_scrubbed`)."""
         if not isinstance(value, str) or len(value) < 4:
@@ -739,15 +752,16 @@ class AiPlugin(MachinePlugin):
 
         redact.register(value)  # (and masked in every record of the process: the T37 review's security M1)
         with self._rt.lock:
-            if value not in self._rt.secrets:
-                self._rt.secrets.append(value)
-                del self._rt.secrets[:-SECRETS_KEPT]
+            secrets = self._secrets()
+            if value not in secrets:
+                secrets.append(value)
+                del secrets[:-SECRETS_KEPT]
 
     def _scrubbed(self, text: str) -> str:
         """`text` with every secret this plugin read or kept through its login, or gave a streamed command, taken
         out."""
         with self._rt.lock:
-            values = sorted(self._rt.secrets, key=len, reverse=True)
+            values = sorted(self._secrets(), key=len, reverse=True)
         for value in values:
             text = text.replace(value, HIDDEN)
         return text
@@ -1178,6 +1192,7 @@ class AiPlugin(MachinePlugin):
     def refresh(self) -> dict:
         """What is installed looked at again now, its version read (a found install's by running it once, windowless,
         with a short timeout) and kept until the next Refresh. A read: nothing is changed."""
+        deployment.check_setting("AI installation folder", self.out.home)  # includes the implicit platform folder
         self._usable()
         with self._rt.lock:
             self._rt.versions.clear()

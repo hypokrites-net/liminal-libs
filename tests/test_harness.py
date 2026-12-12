@@ -733,7 +733,7 @@ def test_a_key_that_cannot_be_read_is_said_before_a_window_opens(tool, project):
 
 
 # -- Command… ----------------------------------------------------------------------------------------------------------
-def test_command_answers_the_lines_on_both_systems(tool, project):
+def test_command_answers_the_lines_on_both_systems(tool, project, hook_admin):
     installed(tool)
     chosen(tool, folder=project)
     answer = tool.ask("command", None)  # the folder kept from the last Open…
@@ -865,7 +865,7 @@ def test_a_short_key_is_told_apart_from_a_folders_name_and_the_lines_stay_the_co
 
 
 # -- Ask… --------------------------------------------------------------------------------------------------------------
-def test_ask_models_asks_the_server_now_through_its_plugin(tool):
+def test_ask_models_asks_the_server_now_through_its_plugin(tool, hook_admin):
     tool.servers()
     assert tool.app.served() == ["ollama", "llamacpp", "vllm"]
     answer = tool.ask("ask_models", "llamacpp/gpu")

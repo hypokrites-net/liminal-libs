@@ -50,8 +50,8 @@ base's is chat alone: a plugin that says nothing more is told as speaking chat.
 Who may ask (1.99.0; the sweep after the review's finding PLT-H1, 2026-11-25): its changes are asked only from its page
 (PAGE_ONLY_HOOKS: install, uninstall, add_instance, change_instance, remove_instance, set_key, forget_key, share,
 start, stop, boot, try_it). The platform hands an ask from any program on this PC to a hook, so another plugin's ask
-of one is refused, and so is an ask that names no one. Its reads and its two services (`serving`, `models_of`) are
-asked by anyone, as before."""
+of one is refused, and so is an ask that names no one. D61 also requires admin proof for host and network hooks,
+including reads and both services (`serving`, `models_of`)."""
 from __future__ import annotations
 
 import dataclasses
@@ -66,8 +66,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
-from .. import instances, layout, ports, resources
-from ..apps.authorization import Unauthorized
+from .. import deployment, instances, layout, ports, resources
+from ..apps.authorization import Unauthorized, request_cache
 from ..apps.tabs import Tab
 from ..sources import keys as keys_mod
 from . import autostart, children, gpu, linux
@@ -539,14 +539,17 @@ class ModelServer(AiPlugin):
     # a prompt sent to it (try_it: the asker's words, answered with the instance's key). Another plugin's ask of one is
     # refused, and so is an ask that names no one; over HTTP liminal-platform 0.34.0 also asks its login whether you
     # are at the page. Before, any program on this PC asked them with two headers: a keyed instance pointed at another
-    # address was sent its key with the next ask. Its reads and its two services (serving, models_of: a harness's and
-    # another model server's asks) are asked by anyone, as before; `launch serve`, the platform's stop and a plugin's
-    # command line call the methods and are no asks. A plugin names only the changes it adds (PAGE_ONLY_HOOKS =
-    # ("pull", "delete_model")): the names add up along the class line (internal.declared).
+    # address was sent its key with the next ask. D61 gates reads and services as well. `launch serve`, the platform's
+    # stop and a plugin's command line call the methods and are no asks. A plugin names only the changes it adds
+    # (PAGE_ONLY_HOOKS = ("pull", "delete_model")): the names add up along the class line (internal.declared).
     PAGE_ONLY_HOOKS = ("install", "uninstall", "add_instance", "change_instance", "remove_instance", "set_key",
                        "forget_key", "share", "start", "stop", "boot", "try_it")
-    SPAWNS_USER_PROGRAM_HOOKS = ("install", "uninstall", "start", "boot")
-    FETCHES_URL_HOOKS = ("install", "try_it")
+    # Host management includes inspecting pidfiles and changing a running program's boot task.
+    # Serving checks local processes and sockets. The Models tab also runs the GPU probe.
+    SPAWNS_USER_PROGRAM_HOOKS = ("install", "uninstall", "start", "stop", "boot", "add_instance", "change_instance",
+                                "remove_instance", "set_key", "forget_key", "share", "log_of", SERVING, "models")
+    # Address changes can inspect folders in a subclass and probe local ports in conflict().
+    FETCHES_URL_HOOKS = ("install", "add_instance", "change_instance", "try_it", "models", "models_of")
     ASKS = (("", SERVING, "whether another inference plugin's instance holds a port of this machine"),)
     INTERNAL_NOTES = ("Each instance's key is a secret pair of its own, LIMINAL_AI_<NAME>_<INSTANCE>_KEY "
                       "(key_variable), kept apart from its instances' pair and never in an answer, a log, an "
@@ -1042,15 +1045,21 @@ class ModelServer(AiPlugin):
         return ""
 
     # -- what an instance answers -------------------------------------------------------------------------------------
+    def _readings(self) -> dict[str, Seen]:
+        """Subclasses consult seen() to filter models_of results. Keep those answers within the request."""
+        if deployment.hosted():
+            return request_cache().setdefault((self._rt, "seen"), {})
+        return self._rt.seen
+
     def seen(self, name: str) -> Seen | None:
         """What an instance answered when it was last asked; None when it was not."""
         with self._rt.lock:
-            return self._rt.seen.get(name)
+            return self._readings().get(name)
 
     def forget_seen(self, name: str) -> None:
         """What an instance answered forgotten: the next look asks it again (after a download, a delete)."""
         with self._rt.lock:
-            self._rt.seen.pop(name, None)
+            self._readings().pop(name, None)
 
     def asked(self, instance: Instance, fresh: bool = False) -> Seen:
         """What it answers (`look`), asked now unless it was asked less than SEEN_S ago (`fresh`: asked now all the
@@ -1069,7 +1078,7 @@ class ModelServer(AiPlugin):
         got = dataclasses.replace(got, at=now, seconds=got.seconds or round(took, 3),
                                   said=self._scrubbed(got.said))
         with self._rt.lock:
-            self._rt.seen[instance.name] = got
+            self._readings()[instance.name] = got
         return got
 
     def seen_facts(self) -> dict:
@@ -1077,7 +1086,7 @@ class ModelServer(AiPlugin):
         nothing)."""
         now = self.out.clock()
         with self._rt.lock:
-            seen = dict(self._rt.seen)
+            seen = dict(self._readings())
         return {name: f"{'answered' if s.ok else 'failed'} at {_when(s.at, now)} in {s.seconds:g} s"
                       + (f" ({s.version})" if s.version else "") + (f": {s.said}" if s.said else "")
                 for name, s in seen.items()}
@@ -1149,6 +1158,8 @@ class ModelServer(AiPlugin):
         if kind not in WHERE:
             raise Refusal("an instance is run here (local), found on this machine (found) or another machine's "
                           f"(remote), not {kind[:20]!r}")
+        if kind != "remote":
+            deployment.check_setting("local model server", name)
         if kind == "local":
             here = self.runs_here()
             if here:
@@ -1188,7 +1199,7 @@ class ModelServer(AiPlugin):
         its port looked at again among this plugin's instances as it is kept. An address left empty stays as it is; a
         port left empty is the maker's; a setting left empty is the tool's own. Refused while it runs, or while its
         task or unit runs it: its settings are read when it starts."""
-        instance = self.instance(name)
+        instance = self._request_instance(name)
         if self._runs(instance):
             raise Refusal(f"stop {instance.name} first: its settings are read when it starts")
         lines: list[str] = []
@@ -1572,7 +1583,7 @@ class ModelServer(AiPlugin):
         """A prompt answered by an instance through its OpenAI-compatible endpoint: cut at TRY_TOKENS tokens and
         ANSWER_CHARS characters, waited for CHAT_S. Refused: no prompt, one past PROMPT_CHARS characters, no model, a
         local instance not running."""
-        instance = self.instance(name)
+        instance = self._request_instance(name)
         text = "" if prompt is None else str(prompt)
         if not text.strip():
             raise Refusal("type a prompt first")
@@ -1638,6 +1649,7 @@ class ModelServer(AiPlugin):
         "context", "tools"}] as last listed, "asked", "port", "speaks" (the families of OpenAI-compatible asks it
         answers, FAMILIES' words: the plugin's word, speaks_of)}]}; with `name`, that one alone (LookupError for
         none). No network, no process; `conflict` is never asked."""
+        deployment.check_setting("model server inventory", name)
         kept = self.kept_instances().instances
         if name:
             key = str(name).strip().lower()
@@ -1649,10 +1661,17 @@ class ModelServer(AiPlugin):
         return {"plugin": self.name, "title": self.title or self.name, "native": self.NATIVE,
                 "instances": [self._row(i) for i in chosen]}
 
+    def _request_instance(self, name) -> Instance:
+        """Refuse local and found instances before even looking for a local server's pidfile."""
+        instance = self.instance(name)
+        if instance.where != "remote":
+            deployment.check_setting("local model server", name)
+        return instance
+
     def models_of(self, name) -> dict:
         """An instance asked now for its models (another plugin's ask, through the platform): {"said", "ok",
         "models": [{"id", "context", "tools"}], "asked"}. A local one that is not running is not asked."""
-        instance = self.instance(name)
+        instance = self._request_instance(name)
         if instance.where == "local" and self._live(instance)[0] is None:
             return {"said": self._idle_words(instance, f"start it on {self.title or self.name}'s page first"),
                     "ok": False, "models": [], "asked": ""}
@@ -2046,6 +2065,7 @@ class ModelServer(AiPlugin):
         lists them (asked once per SEEN_S; a local one that is stopped is not asked), this machine's GPU and what fits
         it, Try it, and more(). Never raises: what failed is said on the page."""
         try:
+            deployment.check_setting("model server host and GPU", None)
             return self._models_page()
         except Exception as e:  # noqa: BLE001 - the page says what failed
             return {"title": "Models", "note": f"this page could not be drawn whole: {self._scrubbed(_words(e))}",

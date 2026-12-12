@@ -25,6 +25,7 @@ import pytest
 
 import liminal_libs
 from liminal_libs import instances, mounts
+from liminal_libs.apps import asking
 from liminal_libs.apps.authorization import EnvironmentLogin, Login, Unauthorized, pair_name, variable_name
 from liminal_libs.machines import autostart, children, modelserver
 from liminal_libs.machines.admin import Startup
@@ -647,7 +648,7 @@ def test_remove_instance_forgets_its_key_and_its_start_at_boot(world):
 
 
 # -- conflicts ---------------------------------------------------------------------------------------------------------
-def test_every_conflict_in_words(world):
+def test_every_conflict_in_words(world, hook_admin):
     p = world.server()
     q = world.server(Other, attach=False)
     p.app = App(p, q)
@@ -1364,7 +1365,7 @@ def test_serving_and_models_of(world):
     assert KEY not in json.dumps(served)
 
 
-def test_two_servers_asking_each_other_from_two_threads_end(world):
+def test_two_servers_asking_each_other_from_two_threads_end(world, hook_admin):
     """S3: each one's status asks the other's `serving` (through the app) while the other asks its own, at once."""
     a = world.server(attach=False)
     b = world.server(Other, attach=False)
@@ -1381,7 +1382,7 @@ def test_two_servers_asking_each_other_from_two_threads_end(world):
     def status(p):
         said[p.name] = p.status()
 
-    threads = [threading.Thread(target=status, args=(p,), daemon=True) for p in (a, b)]  # (daemons: a deadlock
+    threads = [threading.Thread(target=asking.handed(status), args=(p,), daemon=True) for p in (a, b)]  # (daemons: a deadlock
     # fails this test, and does not hold the run)
     for t in threads:
         t.start()
@@ -1393,7 +1394,7 @@ def test_two_servers_asking_each_other_from_two_threads_end(world):
     assert sorted(app.asked) == [("other", SERVING), ("tool", SERVING)]
 
 
-def test_serving_never_asks_conflict_and_another_app_form_is_asked_as_it_takes_it(world):
+def test_serving_never_asks_conflict_and_another_app_form_is_asked_as_it_takes_it(world, hook_admin):
     p = world.server()
     p.add_instance("default")
     p.conflict = lambda *a, **k: (_ for _ in ()).throw(AssertionError("serving asked conflict"))

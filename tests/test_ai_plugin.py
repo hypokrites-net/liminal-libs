@@ -991,7 +991,7 @@ def test_too_old_with_a_stand_in_version(tool, monkeypatch, version, old):
     assert tool.too_old() == ""
 
 
-def test_a_subclasses_own_hooks_refuse_with_a_library_too_old(tmp_path, monkeypatch):
+def test_a_subclasses_own_hooks_refuse_with_a_library_too_old(tmp_path, monkeypatch, hook_admin):
     class Puller(Tool):
         HOOKS = (*Tool.HOOKS, "pull")
         PAGE_ONLY_HOOKS = ("pull",)

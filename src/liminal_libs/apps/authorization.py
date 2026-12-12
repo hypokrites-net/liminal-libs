@@ -496,7 +496,7 @@ def licence(login, name: str, path: Path | None = None) -> dict | None:
 
 
 # -- who asks, as a login: the person at the browser of the request being answered ------------------------------------
-_ASKING: contextvars.ContextVar[tuple[object, object] | None] = contextvars.ContextVar("liminal_user_login", default=None)
+_ASKING: contextvars.ContextVar[tuple[object, object, dict] | None] = contextvars.ContextVar("liminal_user_login", default=None)
 _THREAD = threading.local()
 
 
@@ -515,11 +515,19 @@ def asking_login():
     return held[0] if held is not None and held[1] is _mark() else None
 
 
+def request_cache() -> dict:
+    """Scratch space for this as_user scope and thread only. Nothing persists without a request login."""
+    held = _ASKING.get()
+    return held[2] if held is not None and held[0] is not None and held[1] is _mark() else {}
+
+
 @contextlib.contextmanager
 def as_user(login) -> Iterator[object]:
     """`login` is the asking person's for the block, in this thread alone; put back as it was after."""
-    token = _ASKING.set((login, _mark()))
+    cache = {}
+    token = _ASKING.set((login, _mark(), cache))
     try:
         yield login
     finally:
+        cache.clear()  # a copied context must not retain a request's cached answers
         _ASKING.reset(token)

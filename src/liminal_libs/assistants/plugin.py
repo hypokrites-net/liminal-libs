@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping
 
+from ..child_env import require_desktop
 from ..config import ConfigError
 from ..sources.keys import KeyVar
 from ..sources.plugin import PlatformPlugin, Scanned
@@ -32,6 +33,12 @@ if TYPE_CHECKING:
 REQUEST_CHOICES = ("50", "10", "20", "100", "200", "500")
 TOKEN_CHOICES = ("200000", "50000", "100000", "500000", "1000000", "5000000")
 OUTPUT_CHOICES = ("1024", "256", "512", "2048", "4096", "8192")
+
+
+def _custom_client(assistant: type) -> bool:
+    """Only the library's HTTP scan path is known to run without a local SDK program."""
+    return any(getattr(assistant, name, None) is not getattr(Assistant, name)
+               for name in ("connect", "models", "answer"))
 
 
 class AssistantPlugin(PlatformPlugin):
@@ -60,6 +67,14 @@ class AssistantPlugin(PlatformPlugin):
     key_aliases: tuple[str, ...] = ()  # other names the key is read under (the vendor's own: ANTHROPIC_API_KEY)
     account_label: str = "account (email or name)"
     account_hint: str = "the email or name the key belongs to: shown with its evaluations, sent to the vendor only as a digest"
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        # Older SDK plugins start a bridge or CLI in connect, without declaring a spawn hook.
+        if cls.assistant is not None and _custom_client(cls.assistant):
+            hooks = cls.SPAWNS_USER_PROGRAM_HOOKS
+            if isinstance(hooks, (tuple, list)) and "scan" not in hooks:
+                cls.SPAWNS_USER_PROGRAM_HOOKS = (*hooks, "scan")
 
     # -- what the record form declared as fields: derived here ------------------------------------
 
@@ -186,6 +201,8 @@ class AssistantPlugin(PlatformPlugin):
 
     def scan(self, source) -> Scanned:
         """Its capability scan: Connect (Assistant.connect), the source being its Assistant."""
+        if _custom_client(type(source)):
+            require_desktop()  # also covers run_scan and clients built before a front appeared
         return source.connect(light=False)
 
     # -- what the app asks ---------------------------------------------------------------------------

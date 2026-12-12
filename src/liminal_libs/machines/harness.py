@@ -64,7 +64,8 @@ windows compatibility", and an MCP plugin "that mediates MCP connections to reso
 
 1.99.0 (the sweep after the review's finding PLT-H1, 2026-11-25): its changes are asked only from its page
 (PAGE_ONLY_HOOKS: install, uninstall, use, open). The platform hands an ask from any program on this PC to a hook, so
-another plugin's ask of one is refused, and so is an ask that names no one; its reads are asked by anyone, as before."""
+another plugin's ask of one is refused, and so is an ask that names no one. D61 also gates reads that inspect the
+host, prepare a launch or ask a model server."""
 from __future__ import annotations
 
 import contextvars
@@ -78,7 +79,7 @@ import subprocess
 from dataclasses import dataclass, field
 from typing import Iterable, Mapping
 
-from .. import console, instances, mounts
+from .. import console, deployment, instances, mounts
 from ..apps import authorization
 from ..child_env import require_desktop
 from . import ai, children, windows
@@ -526,13 +527,14 @@ class Harness(ai.AiPlugin):
     # install and its removal (AiPlugin's two, named here because a protocol plugin answers neither), the choice Use…
     # keeps and the window Open… starts, which is handed its server's key. Another plugin's ask of one is refused, and
     # so is an ask that names no one; over HTTP liminal-platform 0.34.0 also asks its login whether you are at the
-    # page. Before, any program on this PC asked them with two headers. Its reads (refresh, command, ask_models) are
-    # asked by anyone, as before; its own code and a plugin's command line call the methods and are no asks. A plugin
+    # page. Reads keep their audience, subject to D61's admin and deployment checks. A plugin
     # names only the changes it adds (PAGE_ONLY_HOOKS = ("extension_install",)): the names add up along the class line
     # (internal.declared), so the base's stay whatever a subclass says.
     PAGE_ONLY_HOOKS = ("install", "uninstall", "use", "open")
-    SPAWNS_USER_PROGRAM_HOOKS = PAGE_ONLY_HOOKS
-    FETCHES_URL_HOOKS = ("install",)
+    # Command prepares the same launch as Open, including writing tool configuration.
+    SPAWNS_USER_PROGRAM_HOOKS = (*PAGE_ONLY_HOOKS, "command")
+    # Authorize the outer request too, so the nested models_of ask carries admin proof.
+    FETCHES_URL_HOOKS = ("install", "ask_models")
     ASKS = (("", SERVING, "what each model server serves: its instances, their addresses, states and models"),
             ("", MODELS_OF, "one model server's models, asked now (Ask…)"))
     INTERNAL_NOTES = ("A model server's key is read through its login by the variable that server's `serving` row "
@@ -608,7 +610,7 @@ class Harness(ai.AiPlugin):
             if name == self.name or not hooks or SERVING not in hooks:
                 continue
             try:
-                said = app.ask(name, SERVING, [])  # the platform's form: the hook's arguments as one list
+                said = self._ask_app(app, name, SERVING, [])
             except Exception as e:  # noqa: BLE001 - one that refuses is left out, its words said
                 notes.append(f"{name} did not say what it serves: {self._refused(e)}")
                 continue
@@ -1068,7 +1070,7 @@ class Harness(ai.AiPlugin):
         if app is None:
             raise Refusal(NO_APP)
         try:
-            said = app.ask(plugin, MODELS_OF, [instance])  # the platform's form: the arguments as one list
+            said = self._ask_app(app, plugin, MODELS_OF, [instance])
         except Exception as e:  # noqa: BLE001 - another plugin's refusal or failure, in its words
             raise Refusal(f"{plugin}/{instance} could not be asked for its models: {self._refused(e)}") from None
         finally:
@@ -1088,6 +1090,7 @@ class Harness(ai.AiPlugin):
     # -- what a start needs -------------------------------------------------------------------------------------------
     def _ready(self, folder, *, opening: bool) -> tuple[Use, dict, str]:
         """What a start needs, each refusal in words before anything is done: (the choice, its instance, the folder)."""
+        deployment.check_setting("harness folder", folder)  # even an empty choice selects the last Open folder
         name = self.title or self.name
         if self.installed() is None:
             raise Refusal(f"{name} is not installed here: Install… first")
@@ -1118,6 +1121,7 @@ class Harness(ai.AiPlugin):
 
     def _folder(self, given) -> str:
         """The folder typed, checked: a whole path, of this system's own disk, a folder here. A Refusal in words."""
+        deployment.check_setting("harness folder", given)  # recheck the effective path after reading the login
         name = self.title or self.name
         example = EXAMPLES["windows" if self.system == "windows" else "linux"]
         text = str(given if given is not None else "").strip()
