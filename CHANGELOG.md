@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.122.0 (2026-12-12)
+
+T125d extends the [D61 guards](docs/hosted.md) to AI hooks.
+
+- AI status and version probes, harness command preparation, model server host management and
+  assistant scans that can start SDK programs require a desktop admin.
+- A model lookup requires admin proof at both the harness and the model server. Hosted lookups
+  use the request vault and pin public destinations through `egress.safe_fetch`. Local and found
+  servers stay on the desktop. Model replies and masking values stay within the hosted request.
+- Assistant settings and client construction stay available. Standard HTTP scans keep their
+  existing admin and public egress checks.
+
 ## 1.121.1 (2026-12-12)
 
 D61 deployment mode by the user's rule, "opt-in + inferred" (as Xiu reads it), and linked apps kept working.

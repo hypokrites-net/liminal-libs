@@ -77,3 +77,32 @@ original TLS name. Reject redirects or explicitly reauthorize each new URL and
 fetch it separately without forwarding credentials. Close streamed responses.
 `egress.check_url(url)` is for inspection only. Passing the original URL to a
 different client after checking it would resolve the name again.
+
+## AI plugins in 1.122.0
+
+Authorize reads and services too. `SPAWNS_USER_PROGRAM` covers host inspection
+and preparation of a launch. An AI plugin's `status` can look for programs, inspect
+folders or check running processes. `refresh` can run a version probe. A harness's
+`command` can write configuration files while preparing the lines it returns.
+Each requires a desktop admin. Hosted calls refuse even a blank folder that
+would select the last project. `present` checks the library version only.
+
+For a model list, authorize `ask_models` and keep the authorization active
+through the call to `models_of`. Both require `FETCHES_URL`. A hosted admin
+can query a public remote instance already in their vault. Enter
+`authorization.as_user(login)` for the request so the instance, key, model
+filters and masking values belong to that request. Local and found instances
+are desktop-only. Hosted `Endpoint` calls use `egress.safe_fetch` at send time
+and refuse custom transports. Keep the same protections for `try_it`.
+
+The Models tab also probes the GPU. The tab, `serving`, logs and instance
+management need a desktop admin, including forms that accept both remote
+and local instances. A subclass can inspect a models folder before calling
+the base method. Preserve the existing page and log audience checks.
+
+Assistant `settings` validates supplied values and `build` constructs a client.
+Only `scan` contacts the vendor. The standard HTTP scan requires an admin.
+The base conservatively treats overrides of `Assistant.connect`, `models`
+or `answer` as desktop-only scans. Cursor and Copilot start SDK programs
+there. Guard any direct SDK use, evaluation routes and extra plugin hooks
+separately. Constructing an assistant grants no permission to run it.

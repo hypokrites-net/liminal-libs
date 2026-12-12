@@ -7,6 +7,7 @@ import importlib
 import os
 import pkgutil
 import sys
+from pathlib import Path
 
 import liminal_libs
 
@@ -28,5 +29,8 @@ def test_every_module_imports_without_the_app():
 
 
 def test_the_version_and_the_thread_setting():
-    assert liminal_libs.__version__ == "1.121.1"
+    assert liminal_libs.__version__ == "1.122.0"
+    root = Path(__file__).resolve().parents[1]
+    assert f'version = "{liminal_libs.__version__}"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert f"## {liminal_libs.__version__} " in (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert THREADS == "1"  # set before numpy loads, by the library
