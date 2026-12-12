@@ -1,193 +1,228 @@
-BASE=2aa3daededd23bf1afbaf03887f8dd6abc2a792d
+BASE=fe651f3cb4d4922014146927e7fd822659b50889
 
-# T125b · D61 shared Python guards
+# T125d · D61 AI hook permissions · liminal-libs 1.122.0
 
 ## Reading
 
-Read planning/AGENTS.md, the D61 decision and answers in liminal-project-plan.md,
-DESIGN-hosted-isolation.md §§2 (T1–10, T23–27), 3.1, 3.3, 4 and 5 (1–4),
-and CRITIQUE-hosted-isolation.md A1, A2, A6, A9–12.
+I read planning/AGENTS.md first, D61 and the user's answers in
+planning/liminal-project-plan.md, the AI and egress sections of the hosted
+isolation design and critique, docs/hosted.md and the T125b handoff at the base.
+I followed the library code below, Platform's list-argument dispatch and the
+concrete Python implementations in the sibling plugin repositories. The
+offline census imported the 16 classes below with this checkout first,
+blocked process starts and network access and read internal.hook_flags on
+every HOOKS name. No sibling repository was edited.
 
-The native executable keeps its OS account's access. A server must prove desktop
-conditions at startup and can only lose trust thereafter. A forwarded browser and
-a local socket are different evidence. Keep T124a's identity on internal hops.
-Neither a same-account peer nor a federated session proves admin authority.
+## Requirements by plugin
 
-The hosted client brings its own authentication and has no host identity.
-Until the per-user container and broker exist, refuse host terminals, command
-servers, AI harnesses, installers and privileged engines. Keep page output and
-cancellation with the authenticated owner through sign-out. Limit inheritance at
-child creation, refuse environment credentials and client-selected execution
-contexts, and pin public HTTP destinations at connection time. Application route
-wiring, front authentication, service accounts, OS isolation and firewall policy
-remain separate work. This change alone cannot make a hosted instance safe.
+Each flag requires a verified Login admin. **P** means SPAWNS_USER_PROGRAM
+and currently requires desktop. It covers host probes and preparation as
+well as starts. **F** means FETCHES_URL. A hook in both columns needs both.
+The audience rules still apply. This table lists effective flags, including
+inherited ones. The contract can name hooks absent from a concrete interface.
 
-## Changes by file
+| Plugins | P | F |
+| --- | --- | --- |
+| aider, codex-cli, opencode, goose, pi, continue | setup, run, status, refresh, install, uninstall, use, open, command | install, ask_models |
+| cursor, copilot | scan | scan |
+| claude, codex, grok | none | scan |
+| llamacpp, ollama, vllm, lmdeploy | setup, run, status, refresh, install, uninstall, add_instance, change_instance, remove_instance, set_key, forget_key, share, start, stop, boot, log_of, models, serving | install, add_instance, change_instance, models, models_of, try_it |
+| mcp (also inherits AiPlugin) | setup, run, status, refresh, rpc, add_command, change_server, remove_server, set_secret, forget_secret, look_tools, approve_tools, start_server, stop_server, install_server, uninstall_server | add_address, look_tools, start_server, install_server |
 
-Implementation commit `4baefd4`. Paths below are under `src/liminal_libs/` unless stated.
+## Per-hook decisions and call paths
 
-| Files | Change |
-| --- | --- |
-| `deployment.py`, `web.py`, `apps/app.py`, `ui/static/theme.js` | One process policy, effective UID check, listener and seat probes, forwarding latch before peer trust, app log, page metadata and hosted title. Sensitive settings use `deployment.check_setting(field, value)`. |
-| `apps/authorization.py`, `config.py`, `sources/plugin.py` | Refuse environment reads and writes even on previously lent logins. No operator environment, file or shared login fills gaps in a hosted request vault. |
-| `internal.py`, `apps/asking.py`, `apps/app.py`, `sources/plugin.py` | Inherited flags, admin proof, named hosted grants (none), direct and handed dispatch, hosted refusal of codebase fetch. |
-| `assistants/plugin.py`, `sources/publisher.py`, `machines/{admin,containedservice,containerhost,firewall,harness,linuxadmin,modelserver,plans,plugin,protocol,segments,worldweb,wsl}.py` | Flag hook families, check MCP page and RPC paths, carry the approved asker to work threads. |
-| `machines/terminal.py` | Server PTY requires admin and desktop. WorkRegistry scopes terminals and jobs by user and name, invalidates pending polls and discards buffered output on sign-out. |
-| `child_env.py`, `console.py`, `dkim.py`, `dns.py`, `docker.py`, `host.py`, `lifecycle.py`, `netpath.py`, `proc.py`, `proctree.py`, `provenance.py`, `apps/codebase.py`, `ebpf/watch.py`, `linuxsys/__init__.py`, `storage/link.py` | Named environment bases for commands, probes and shutdown helpers. Refuse unbrokered programs in hosted mode. |
-| `machines/{ai,autostart,children,download,gpu,harness,keep,linux,node,terminal,uv,wsl}.py` | Filter ambient copies and preserve explicit tool inputs on desktop, including second-hop console launches. |
-| `egress.py`, `apis.py`, `datasets.py`, `instances.py`, `ports.py`, `publications.py`, `wsclient.py`, `apps/{binding,login}.py`, `assistants/verify.py`, `sources/http.py`, `machines/{builds,containerhost,endpoint,lookups,rest,world,wsl}.py` | Check every DNS result, connect by number with the original Host and TLS name, refuse unsafe redirects, guard configurable HTTP and socket callers. Fixed internal IPC such as stop signals is separate. |
-| `tests/conftest.py`, `tests/test_*.py` | Isolate server policy per test, model verified admins for existing functionality tests, update inheritance and forwarding expectations. New cases below use stand-ins. |
-| `pyproject.toml`, `__init__.py`, `tests/test_imports.py`, `CHANGELOG.md`, `docs/hosted.md`, `REPORT.md` | 1.121.0, migration and handoff. No new dependencies. |
+Paths in the library are relative to src/liminal_libs. Plugin references
+use the package under the corresponding plugin-platform-*/src directory.
+
+### Shared reads and harnesses
+
+* `Plugin.ask` checks the offered interface and `asking.check_closed`.
+  `App.ask` also checks the audience. `App.authorize_hook` establishes admin
+  proof only for a flagged request. An outer hook that calls a protected
+  service needs a flag too. Both `Harness` asks use `AiPlugin._ask_app` to
+  pass a list to Platform and separate arguments to the library's App.
+* `AiPlugin.present → too_old → version_tuple` compares the library's version
+  with LIBS_FLOOR. No host inspection. `MachinePlugin.instances` returns
+  the empty tuple. This is the Docker contract, distinct from a model
+  server's kept instances. `Plugin.scan` and `Plugin.settings` are
+  NotImplementedError stubs here. The contract omits all three from
+  the AI machine interfaces. No scan program, folder argument or URL
+  exists on these paths. Leave those names and present unflagged.
+* `Harness.refresh → _forget_servers → AiPlugin.refresh → installed →
+  _keep_version → read_version`. The five plain harnesses inherit the
+  empty version reader. They inspect app/CURRENT and files. Aider checks
+  the virtual environment, Codex CLI its binary, OpenCode the binary and
+  rg, Goose its executable and Pi Node, rg and package metadata. The
+  shared hook really can execute a discovered program. llama.cpp's
+  release.py:450–465 calls short with version or --version and
+  --list-devices. Ollama's release.py:240–256,269–274 calls stream with
+  -v. P on AiPlugin. Check the installation folder including the implicit
+  default before discovery or the version reader's error handling.
+* `Harness.status → AiPlugin.base_status` inspects the install, mounts,
+  downloads and running windows. `running` polls tracked children and
+  can end expired MCP launch tokens. `_served` asks other plugins for
+  `serving`. `_terminal` searches PATH and follows the terminal link
+  on Linux. Windows checks the interactive desktop. Aider's main_more
+  (618–620) and Goose's (747–751) inspect the saved project for steering
+  files or plugins and skills. P on status. The existing `_steady`
+  wrapper returns an unavailable page before subclass code or the
+  fallback can probe the host during a direct hosted draw.
+* `command → _ready → installed, _kept, _folder, serving_of → _prepared
+  → _launch → launch → _shown`. The path passes through mounts.foreign
+  and isdir. Command returns start lines and host paths with placeholders,
+  issues no MCP token and starts no window. Launch preparation itself
+  can write configuration. Aider calls _write_config (535), Codex CLI
+  write_config (570), OpenCode _write on opencode.json (488), Goose
+  write_provider (654) and Pi write_files and place_tools (547–548).
+  Aider and Goose delegate their command overrides to the base. This
+  warrants desktop admin access. Check the folder before any inspection,
+  including None or blank, and recheck the effective path after reading
+  the login in case the process has switched to hosted.
+
+### Model servers
+
+* `Harness.ask_models → split_server → app.ask → ModelServer.models_of
+  → instance → asked(fresh=True) → look(endpoint(instance), instance)`.
+  F on both entry and service so authorization survives the handoff.
+  The harness passes an instance name. Only the model plugin builds
+  the address and reads its key. Reject local and found instances before
+  _live can read a pidfile or a subclass can inspect a local server.
+  `try_it → endpoint.chat` has the same restriction.
+* The base look uses GET /v1/models. The four server.py implementations
+  use the same Endpoint. llama.cpp checks /health and /props then /models
+  or /v1/models. Ollama reads /api/version, /api/tags, /api/ps and
+  optionally /api/status and POST /api/show. vLLM uses /version,
+  /v1/models and /health. LMDeploy uses /v1/models and /health. Its local
+  path can inspect logs and stop a fallback process.
+* `Endpoint._send → requests_transport → egress.safe_fetch` in hosted
+  mode keeps the watchdog active and streams raw bounded reads. The
+  existing public adapter checks all DNS answers at connect, dials by
+  number and keeps the HTTP and TLS host. No redirect is followed.
+  A custom transport is refused hosted, including on a client made
+  before a front appeared. Desktop keeps its transport and loopback.
+* Hosted `AiPlugin._login → held_login → lent_login` uses the current
+  request vault for instance definitions and keys. An instance name
+  alone cannot identify its owner. `authorization.as_user` scopes model
+  readings and the plugin's masking list to the request and thread.
+  The same request can still call `seen` after super().models_of as
+  Ollama's cloud_ids and llama.cpp's _servable do to filter results.
+  The desktop caches stay separate.
+* `status → _reading → _table, _live, _boot_states` inspects processes
+  and pidfiles and can schedule autostart.read. `serving → _row →
+  _reading(boot=False)` skips the boot command but still reads sockets
+  and processes. LMDeploy can call stop_fallbacks before super().serving.
+  Both hooks need P. `models → _models_page → asked` can fetch on a
+  cache miss and `_gpus → gpu.kept → read` can run nvidia-smi. Both P
+  and F apply. `choose` selects an existing name for the page in memory
+  and contacts no server. It keeps its ordinary audience.
+* Add and change select the address, ask other servers' protected
+  inventories and may test the local port via conflict(ask=True).
+  Ollama can check a models folder before calling the base. Require both
+  flags and reject local choices at the base. Remove and stop can end a
+  child or remove a boot task. Share and the key changes check running
+  children and pidfiles via _runs. log_of reads host files. P applies to
+  these hooks and LOG_HOOKS still applies to log_of. These mixed forms
+  are desktop-only even when managing a remote definition. Hosted admins
+  can ask public remote instances already present in their own vault.
+
+### Assistants
+
+* `AssistantPlugin.settings → plan_of, model_of, allows, _int_cap,
+  KeyVar.value` validates supplied values against tables and constructs
+  AssistantSettings. `build → Settings.plugin` or the settings fallback
+  constructs an Assistant, lazy MachineLedger objects, RateLimiter and
+  HTTP client. Cursor and Copilot construct SdkRuntime and derive its
+  home with Path arithmetic. There is no editor command, executable
+  search, directory creation, send or process launch in either hook.
+  Neither needs a flag. The returned client conveys no admin proof.
+* `scan → connect(light=False)` is F. The standard path calls models
+  and optionally answer through AssistantClient, HttpClient._request
+  and egress.fetch. Claude, Codex and Grok keep this path. Cursor's
+  connect opens SdkRuntime, discovers a bridge, creates its workspace
+  and state, launches the bridge and connects the SDK. Copilot opens
+  SdkRuntime, creates its home and event loop and starts the SDK's CLI
+  via Connection.start. Both query the vendor. Add P for assistants
+  replacing connect, models or answer and check the actual client at
+  scan time, including run_scan after a deployment switch. This treats
+  custom HTTP implementations conservatively too.
+
+## Changes
+
+* `f16ecb7` updates the AI bases, assistant scan classification, request
+  scope, Endpoint and regression tests. Existing audience, version-floor,
+  port-conflict and command tests now supply verified desktop admin proof
+  where needed. The concurrent inventory test hands proof to each worker.
+* `d1186e6` sets 1.122.0 in pyproject.toml and the package, checks the
+  release metadata, and updates CHANGELOG.md and docs/hosted.md.
+  No dependency changes.
+* `ceb099c` keeps the logbook registration path compatible with a
+  standalone run state. The logbook regression test passes without
+  changing its stand-in.
 
 ## Undo table
 
-Test names below are distinctive substrings. A grouped in-memory removal of checks in eight modules
-produced 70 expected failures in 97 cases. A separate address-check and second-resolution mutation
-produced 21 failures. No mutation was written to the worktree.
+Running the new test module and the release assertion against untouched
+1.121.1 gave 16 expected failures and 5 passes. The unchanged cases cover
+contract stubs, the HTTP-only assistant and desktop preparation. I also
+ran three groups of in-memory reversions against the 20 new cases.
+Restoring the old transport and dropping selected consumer checks caused
+10 failures. Removing the outer fetch and SDK flags plus selected cache
+and folder checks caused 11. Reverting status, tab, filter and argument
+handling caused 5. Dropping only same-request model storage caused 1.
+Names below are test substrings in tests/test_ai_hook_guards.py unless noted.
 
-| Undo | Regression tests under `tests/` |
+| Undo | Test that catches it |
 | --- | --- |
-| Allow root, unknown mode, missing seat, domain scope, wildcard bind, known tunnel, later mode reset | `test_deployment.py` — `native_root`, `positive_opt_in`, `desktop_needs_proof`, `logind`, `domain_login`, `each_listener`, `known_unmarked`, `tunnel_environment`, `front_latches` |
-| Trust hosted Host, peer or cached account, skip the front latch or page field | `test_deployment.py` — `hosted_without_a_mark`, `front_latches`. `test_web_front.py` — `cached_owner`, `only_until_a_front` |
-| Drop admin, hosted or named-plugin gate, omit flags, let RPC or jobs bypass it | `test_hook_guards.py` — `admin_and_named`, `no_login`, `flags_accumulate`, `explicit_handoff`, `mcp_command`, `built_in_hook`, `explicit_route` |
-| Share a name or buffer, impersonate an owner, leave work after sign-out or permit hosted PTYs | `test_user_work.py` — `same_names`, `explicit_admin`, `no_shared_job`, `long_poll`, `failed_close`, `server_terminal` |
-| Leak ambient keys, add a raw start or allow hosted launches | `test_child_env.py` — `only_the_named`, `commands_filter`, `console_filters`, `every_raw_start`, `no_hosted_program`. Also `test_review_item26_p3.py` and `test_children.py` |
-| Use process identity, saved settings or another vault | `test_deployment.py` — `old_logins_are_revoked`, `only_the_current_vault` |
-| Trust a private or mixed DNS result, re-resolve, drop TLS verification or follow an unchecked redirect | `test_egress.py` — `no_nonpublic`, `late_private_answer`, `one_resolution`, `pinned_https`, `allowed_redirect`, `fetchers`, `urllib_downloads`, `socket_clients` |
-| Allow a program, context, target, SQL or URL setting, including an implicit default | `test_deployment.py` — `setting_consumer` |
+| Drop a required flag, weaken inheritance or gate a pure read | inherited_requirements_and_admin_proof, contract_stubs_and_present |
+| Let a hosted status, refresh or command inspect the host | hosted_direct_reads_stop_before_discovery_and_launch |
+| Omit the second check of the saved path | front_during_login_read_refuses_the_kept_folder |
+| Break desktop admin preparation, version execution or nested dispatch | desktop_admin_prepares_lines, desktop_admin_asks_loopback, test_who_asks_ai.py and test_harness.py |
+| Let a custom scan start hosted or restrict ordinary HTTP clients | settings_and_build_are_lazy, custom_steps_of_the_standard_scan |
+| Probe local servers, inventory or GPUs before refusal | hosted_refuses_local_servers_before_any_probe |
+| Use a shared login or model cache, lose the pin, deadline, Host or close | hosted_model_lookup_uses_request_vault_and_one_pinned_fetch |
+| Retain masking values across user scopes, contexts or threads | hosted_masking_is_scoped_to_one_request_and_thread |
+| Accept mixed DNS answers or use a custom transport after a front | model_endpoint_rechecks_mode, test_egress.py |
+| Require a complete plugin to register a masking value | test_logbook_review.py, the_secrets_a_service_or_a_run_is_given_are_registered |
+| Break concurrent admin conflict checks | test_modelserver.py, two_servers_asking_each_other_from_two_threads_end |
+| Revert the package version, project version or release entry | test_imports.py, the_version_and_the_thread_setting |
 
-## T125c integration
+## Per-plugin follow-ups
 
-Line numbers refer to the sibling sources inspected for this run. No edits were made there.
-Use liminal-libs 1.121.0 in each environment. Require the new API rather than falling
-back to older gates. The native executable does not call server startup.
+* Platform routes must authorize the actual hook around dispatch and supply
+  the request vault. Direct callers outside the hook dispatcher still own
+  their authorization. Public hosting still requires the wider D61 isolation work.
+* Continue has separate extension_install, extension_remove and editor_config
+  hooks. Verify their editor, folder and download checks in that plugin.
+* Cursor and Copilot also open their runtimes from models and answer outside
+  these hooks. Guard SDK open and evaluation routes there, including clients
+  created before the mode changed.
+* Review the model plugins' additional find, clear_found, pull and delete_model hooks,
+  llama.cpp and Ollama load, unload and details, and llama.cpp build.
+  Plugin-owned caches and direct host operations need their own checks.
+  The five plain harnesses need no per-plugin changes for the hooks here.
 
-### Platform
+## Checks and handoff
 
-Paths relative to `platform/src/liminal_platform/`.
-
-1. In `cli.py:183–195`, before `_app` and `serve_databases`, resolve the held Login scope
-   (`apps.scope.Scope.find()` with Login's local fallback). Call
-   `deployment.start_serving(address="127.0.0.1", scope_kind=scope.kind, log=log)`.
-   Use the actual bind IP if changed. In `app.py:1130–1143,1767,2600` apply the same policy
-   before plugin attachment, autostart or node setup for other serving entry points.
-   Keep privileged plugins, host database nodes and install/update paths disabled hosted.
-   Skip EnvironmentLogin, including the memory copy. Use the request vault through
-   `asking_login()` at `app.py:1630,1693,1730–1732`. Never cache credentials on a shared plugin.
-2. At `app.py:2193–2222` put the whole existing `_from_page` body, from the first
-   `refusal` through `yield`, inside `with self.authorize_hook(handler, m, hook):`.
-   This covers `2807,2855`. Keep the page and plugin audience checks at `2133–2184`.
-   Apply the same context to RPC at `2344–2379`, retaining bearer validation, and
-   authorize direct reads at `1585,1879–1891,2333,2394` before calling the plugin.
-   Omit disallowed entries from aggregate views. Guard settings, enable and instance
-   paths at `2747,2756,2759,2871` before their side effects. For setup, update and terminal
-   routes at `2815–2849`, require `self.present(handler, flags=(asking.SPAWNS_USER_PROGRAM,)) is True`
-   on every operation, plus the plugin's flags and existing confirmations. In
-   `cli.py:239–264`, direct setup/run and flagged reads need equivalent verified Login
-   admin proof. Refuse without it. A shell, page marker or local account is insufficient.
-3. Replace both dictionaries at `app.py:1159,1171` with one
-   `self.work = machines.terminal.WorkRegistry()`. Bind `work = self.work.for_user(uid, is_admin=login.is_admin(s))`
-   while Login verifies the session is still live under its lock. Derive a canonical ID
-   from Login's realm and authenticated user, never from a request field or token.
-   Keep remote identities distinct and non-admin. Use `owner=other_uid` only for a deliberate
-   admin action. Translate permission failures to 403 and missing resources to 404.
-4. At `app.py:1372,1944,2419–2426,2449–2468,2485,2783–2799` use `work.job(name)`,
-   `rollback = work.start_job(name, setup)` (it starts the thread), `rollback()` on immediate
-   hook refusal, and `work.job(name, since=since, wait=_wait(query))` for polling.
-   Preserve the startedAt and cancellability checks before calling the returned job's
-   `cancel()`. Keep the existing `_handed` at `671–690,820`, which transfers the Login
-   context and approved asker. At `161–210,814` remove shared output echo for personal
-   jobs. Do not stream user output into plugin-wide logs or cache it in shared status.
-5. At `app.py:2502–2512,2549–2592,2821–2843` use `work.open_terminal(name, argv, title, factory=self._terminal_of, keep=KEPT_SHOWN)`,
-   `work.read(name, since, wait)`, `work.write(name, data)`, `work.close_terminal(name)`
-   and `self.work.close_idle(now, TERMINAL_IDLE_S)`. At `2623,2650` stop admission,
-   use `self.work.shutdown()` and retain the existing graceful worker waits with
-   server-only thread tracking. Register `self.work.sign_out` with the held Login.
-
-### Login
-
-Paths relative to `login/src/liminal_login/`.
-
-1. At `cli.py:140–147` resolve the scope once and make the same `start_serving` call
-   before constructing LoginApp. Include held-login startup at `app.py:394–416`.
-   Hosted startup must refuse if either active or own UserStore has
-   `secret_kept() is not None` or `passwordless_kept()` (`users.py:467,511`).
-   Check before opening plugins. Keep `is_admin` at `app.py:1026` false for remote
-   sessions. Today's admin is the secret user, so hosted has no admin until an
-   independent trusted provisioner exists. Never promote the first client.
-2. At `app.py:1034` reject hosted secret sign-in with 403 before parsing any remote name.
-   Also refuse passwordless creation, remote passwordless results and no-session user
-   creation at `994,1056,1232–1247`. Keep `1074` in the away bucket. Wrap `881–893`
-   with `self.authorize_hook(handler, p, "page")` or `"change"` as appropriate and
-   preserve tab/admin checks. Flag sensitive login changes at the plugin.
-3. Add an end-session callback for the containing app. At `app.py:645–650,700–713`
-   call it for every removed session (idle sweep, password changes at `670–678`,
-   explicit sign-out at `1258–1267`, shutdown). Remove from the live map first.
-   Revoke the same canonical user ID as above outside the Login lock. Ensure vault
-   close and remaining callbacks still run if one cleanup fails. At `userlogin.py:37–69,102–118`
-   implement per-user `save` via the vault or refuse writes. Never fall back to service keys.
-4. At `app.py:951–976,1437–1451` replace configurable opener calls with
-   `egress.safe_fetch(url, method=method, headers=headers, data=payload, timeout=...)`
-   in hosted mode. Refuse redirects, require authorized HTTPS origins, retain size limits
-   and parse the response status explicitly. Use in-process IPC for local pairs.
-   Keep service mail credentials outside all client/plugin interfaces.
-5. At `login/docker/Dockerfile:20` select a non-root USER. At `login/docker/Caddyfile:20–21`
-   preserve/validate Origin and replace the bare mark with authenticated forwarding.
-   The desktop `web.local_only` gate rejects **all** hosted requests, including T124a's
-   marked links. Add a separate verified ingress before enabling hosted routes.
-   At `app.py:905–913,1001` use Secure host-only cookies and keep tokens out of browser JSON.
-   Keep code read-only, refuse unsafe service accounts, restrict local IPC to protected
-   pathname sockets and apply outbound firewall policy. No broker or container ships here.
-
-### Plugins
-
-Paths below abbreviate `incoming/plugin-platform-NAME/src/plugin_platform_NAME/__init__.py`
-with underscores in Python package names.
-
-* Verify inherited flags with `internal.hook_flags(plugin, hook)` on every hook.
-  Admin Linux/Windows `256/148` inherit ROOT. Add `ROOT_HOOKS` covering all privileged
-  extensions in firewall Linux/Windows `247/428` and eBPF `901`. Docker `277`, Kubernetes
-  `214` and LXD `324` inherit ENGINE. Add `ENGINE_HOOKS = ("*",)` to libvirt `293`
-  and Hyper-V `297`. At Docker `engines.py:232,319`, Kubernetes `kubectl.py:47,73,125–141`
-  and `652`, libvirt `389,421`, LXD `448,493` call `deployment.check_setting(label, value)`
-  before reading or acting on DOCKER_HOST, DOCKER_CONTEXT, KUBECONFIG, kube exec,
-  SSH, engine or URI selections, even when defaulted. Apply the same refusal at
-  DuckDB `76` and SQLite `80` for user paths and SQL. Never run client SQL in the service.
-* At MCP `64–77,190–249` explicitly declare `SPAWNS_USER_PROGRAM_HOOKS` on command
-  configuration, starts, tools, RPC and installers, plus `FETCHES_URL_HOOKS` on
-  address, catalogue and network operations. Check command, folder and address values
-  with `deployment.check_setting`. Use `egress.safe_fetch` for authorized public
-  requests at `bridge.py:44,103,162`. Do the same for external feeds and API endpoints.
-  A standalone `check_url` followed by an ordinary request would lose the pin.
-* Verify Harness inheritance on aider `253`, codex-cli `110`, opencode `136`, goose
-  `127`, pi `98` and continue `246`. Add spawn flags to continue's extra installation
-  and editor hooks at `277–290`. Audit cursor `212` and copilot `223` separately.
-  They derive from AssistantPlugin. Flag any command-capable actions explicitly.
-  Test non-admin, federated, authorized desktop and hosted requests plus cross-user
-  polls, sign-out and startup refusals with stand-ins.
-
-## Checks and delivery
-
-* `python -m pytest -q` passed twice with **4,584 passed, 20 skipped**. The last run
-  took 245.21 seconds with skip reporting enabled. The supplied baseline was
-  4,479 passed and 17 skipped. The project interpreter was inaccessible in the
-  sandbox and the approval request failed. Used Python 3.12.14 on Windows with
-  this checkout's `src` first, runtime packages and the app venv's site-packages.
-  The skip list includes two Python 3.14+ checks and one optional Integrator
-  import. The latter passed separately with `store/src` visible. No skips added.
-* Focused guards and related regressions passed 166 tests. The final change to
-  the HF test's stand-in value and newline passed its own rerun. The new tests
-  use stand-ins. The pre-existing CI suite includes loopback server and socket
-  tests. No external services or real client programs were used for validation.
-* `git diff --check` and the planning secret scan passed on the implementation.
-  No dependencies added. No public deployment, Linux console, broker, real
-  sign-out integration or external plugin was exercised.
-* Shared Git metadata refused `index.lock` and the approval request failed.
-  Commits are in the authorized private copy at `target/T125b-private` on
-  `codex/T125b-libs-guards`. The original worktree retains the edits. Patches
-  and this report are in `target/T125b-handoff/`. Nothing was pushed.
-
-The seat and process probes are conservative. Unknown or later unmarked relays
-can escape detection on an opted-in desktop. Never expose it. Hosted ingress,
-user store policy, job and terminal lifecycle wiring, external plugin adoption,
-and operating-system enforcement remain with T125c and the later isolation work.
+* `python -m pytest -q` passed with **4,593 passed, 19 skipped** in
+  239.95 seconds. The skip report includes two Python 3.14+ cases for
+  tar.zst and deferred annotations. No skips added.
+* Windows Python 3.12.14 imported this checkout's src first, with its
+  runtime packages, the app venv's site-packages and Integrator sources
+  available. The app's Python 3.15 launcher was inaccessible in the
+  sandbox and the approval request failed. Each run used a fresh
+  temporary directory.
+* 496 focused tests passed. After the logbook compatibility change the
+  20 new cases and the logbook regression passed together. The new
+  tests use no_outside, with fake runners, SDK, login, DNS and sockets.
+  No new live calls or process starts were added.
+* Offline checks with the concrete classes passed. Simulated safe_fetch
+  replies exercised all four models_of implementations, including
+  Ollama's cloud-only and llama.cpp's incomplete-model filters.
+  Cursor and Copilot settings and build succeeded with empty credentials
+  and both hosted run_scan calls refused before SDK use.
+* `git diff --check` and the planning secret scan passed.
+* The shared worktree refused Git's index.lock and the approval request
+  failed. Commits use the authorized private copy at target/T125d-private
+  on codex/T125d-libs-harness-flags. The original worktree retains the
+  same edits. target/T125d-handoff holds the format-patches from BASE
+  and a copy of this report. Nothing was pushed.
