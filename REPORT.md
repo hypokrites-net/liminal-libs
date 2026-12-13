@@ -1,4 +1,4 @@
-BASE=d9e3533f036a4d54aa83c560fdf6d7761e635bac
+BASE=b96d5e56bfecbec614c6a82ba07c1a305994bb3a
 
 # T82b clean-stop review for liminal-libs 1.123.0
 
@@ -304,7 +304,7 @@ Uninstall clears both hold maps after successful unregister, including when the 
 
 ### Caller changes
 
-In `store/src/liminal_integrator/fetcher.py:825-835`, T91 should remove the redundant force call at line 831 and report the shutdown result, including survivors. If a direct call remains, catch `lifecycle.SignalRefused`, report the child as left, and retain the handle until exit. Do not record it as killed or call `_forget_child` on refusal. At line 1006 declare writers explicitly. Libs controls its returned holder handle, while the app owns which work it schedules and how it handles a survivor. A launcher confining the writer must allow safe breakaway before that writer can run. No application files were changed.
+In `store/src/liminal_integrator/fetcher.py:825-835`, T91 should remove the redundant force call at line 831 and report the shutdown result, including survivors. If a direct call remains, catch `lifecycle.HolderForceRefused`, report the child as left, and retain the handle until exit. As of T82f, `except OSError` guards no longer swallow this refusal. Do not record it as killed or call `_forget_child` on refusal. At line 1006 declare writers explicitly. Libs controls its returned holder handle, while the app owns which work it schedules and how it handles a survivor. A launcher confining the writer must allow safe breakaway before that writer can run. No application files were changed.
 
 ### Undo checks
 
@@ -361,3 +361,37 @@ Ran `python -m pytest -q -W error::SyntaxWarning` in 231.42 seconds with bundled
 All 175 tests in the three edited test files passed. The combined undo run produced 12 expected failures, including the failed trap and unreadable cgroup cases. `git diff --check` passed.
 
 The shared worktree index was read-only and the escalation request failed. Commits and patches use a private copy of `codex/T82e-clean-stop-rules` at the requested base under `target/private`. The original worktree retains the same edits. Apply the patches in `target/T82e-handoff/` once to a clean d9e3533 base.
+
+## T82f clean-stop markers for 1.123.0
+
+1. Under the ledger guard, an unreadable marker still blocks. A readable marker with no parseable PID and birth pair expires at a wall-clock age of two seconds. Parsed markers keep T82e's identity checks. Reclamation rechecks the observed text with `_unlink_if`.
+2. Writes now flush, fsync and close before the body runs. A publication failure permits cleanup of an exact prefix of the token, including an empty file. A published token still requires an exact match.
+3. Release tries the unlink up to five times with 20 ms between attempts. On exhaustion the ledger remembers its leftover and propagates the original body or publication error, or the cleanup error if the body succeeded.
+4. Holder `kill()` and Windows `terminate()` raise `lifecycle.HolderForceRefused(RuntimeError)`. See the updated T91 integrator caller note above. Plugin signal checks retain `SignalRefused`.
+5. The WSL drain uses the cgroup2 root or the hybrid unified mount. If neither exists when a group needs checking, it reports the unit as left immediately. The shell fake models both mounts and a v1-only guest.
+
+### T82f undo checks
+
+Each edit below is in `src/liminal_libs/lifecycle.py`. Tests are in `tests/test_clean_stop_contract.py`.
+
+| Rule | Single change | Failing test |
+| --- | --- | --- |
+| 1 | Replace the mtime comparison in `_holder_gone` with `return False`. | `test_incomplete_marker_expires_by_mtime` |
+| 2 | Replace `mark.startswith(partial)` with `mark == partial`. | `test_failed_marker_publication_removes_prefix[flush]` |
+| 3 | Replace `if completed:` with `if True:` in release cleanup. | `test_marker_cleanup_retries_preserve_body_error[True]` |
+| 4 | Change the base of `HolderForceRefused` to `OSError`. | `test_holder_refusal_escapes_oserror_guard` and both integrator handle cases |
+
+In a separate source copy I applied all four reversals and changed the hybrid fallback in `machines/wsl.py` to use the root mount. The combined run produced 13 expected failures, including `test_hybrid_cgroup_mount` and `test_legacy_cgroup_layout_stops_polling` in `tests/test_wsl_drain.py`. The fsync failure and transient unlink cases still passed.
+
+### T82f checks and handoff
+
+| Full suite with SyntaxWarning as an error | Passed |
+| --- | ---: |
+| Claude's T82e run | 4,725 |
+| T82f | 4,728 |
+
+`python -m pytest -q -W error::SyntaxWarning` passed in 210.70 seconds with 20 skipped and no failures. The three focused files passed all 188 cases. T82f added 13 cases relative to the local T82e run of 4,715. The ten-pass difference between the two T82e environments remains unexplained.
+
+System Python was unavailable. I used bundled Python with `src` first on PYTHONPATH and a temporary startup guard that loaded existing development packages and blocked subprocess creation. Tests used no real WSL. Running with temporary files inside the worktree initially caused seven failures. A fresh system temporary directory resolved all seven without code changes.
+
+Git could not write the shared index and the approval request failed. The commits are on a private copy of `codex/T82f-clean-stop-markers` under `target/private`. The original worktree has the same edits, uncommitted. Apply the patches in `target/T82f-handoff/` once to a clean b96d5e5 base.

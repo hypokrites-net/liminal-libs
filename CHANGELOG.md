@@ -39,6 +39,12 @@ T82e tightens the clean-stop rules.
 - Refuse systemd stop hooks and modes other than control-group before writing overrides. Check cgroup membership before reporting a drained guest.
 - Raise SignalRefused when a holder rejects kill or Windows terminate. Fix the drain fake's SyntaxWarning.
 
+T82f fixes ledger marker recovery and shutdown reporting.
+
+- Reclaim malformed markers after two seconds. Flush and sync each new marker, clean up failed writes and retry busy unlinks without masking the original error.
+- Raise `HolderForceRefused` on holder kill and Windows terminate so callers can distinguish refusal from an OS error.
+- Check the unified cgroup mount on hybrid WSL guests and report unsupported v1 layouts promptly.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.
