@@ -11,6 +11,24 @@ from liminal_libs.machines import containerhost as host, dockerruntime as docker
 from liminal_libs.storage import history, link
 
 
+@pytest.fixture(autouse=True)
+def _msvcrt_stand_in(monkeypatch):
+    """Tests that set os.name to "nt" reach proc.exclusive's Windows lock. Off Windows, msvcrt does not exist, so a
+    stand-in maps its byte-range lock onto the same flock the POSIX branch uses. On Windows the real module is used."""
+    try:
+        import msvcrt  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    import fcntl
+    import sys
+
+    def locking(fd, mode, nbytes):
+        fcntl.flock(fd, fcntl.LOCK_UN if mode == 0 else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    monkeypatch.setitem(sys.modules, "msvcrt", NS(LK_UNLCK=0, LK_LOCK=1, LK_NBLCK=2, LK_RLCK=3, LK_NBRLCK=4, locking=locking))
+
+
 @pytest.mark.parametrize("signal", [life.Signal.TERM, life.Signal.KILL])
 def test_mixed_group_never_forces_child(signal):
     leader = life.Proc(11, 1, "worker", "worker", 1)
