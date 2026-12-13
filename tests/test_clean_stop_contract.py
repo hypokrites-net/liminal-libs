@@ -685,14 +685,21 @@ def test_linux_double_failure_keeps_running_holder(monkeypatch, tmp_path, caplog
     raw.assert_not_called()
 
 
-def test_foreign_current_marker_reclaimed_under_os_lock(tmp_path):
+def test_live_main_marker_blocks_until_release(tmp_path):
     clock = life.FakeClock()
     table = life.FakeTable([life.Proc(74, 1, "app", "", 4)])
     marker = tmp_path / "ledger.lock"
-    marker.write_text("74 4 888-12345678")
-    ledger = life.Ledger(tmp_path / "ledger", table, clock, clock.sleep)
+    token = "74 4 888-12345678"
+    marker.write_text(token)
+
+    def release(seconds):
+        assert marker.read_text() == token
+        clock.sleep(seconds)
+        marker.unlink()
+
+    ledger = life.Ledger(tmp_path / "ledger", table, clock, release)
     ledger.register_holder(74, 4)
-    assert ledger.rows()[0].holds_data and clock() == 1000 and not marker.exists()
+    assert clock() > 1000 and ledger.rows()[0].holds_data and not marker.exists()
 
 
 @pytest.mark.parametrize("owner", ["platform", "integrator"])
@@ -729,8 +736,9 @@ def test_integrator_writer_handle_refuses_force(monkeypatch, command, caplog):
     assert launch.call_args.kwargs["creationflags"] & life.CREATE_BREAKAWAY_FROM_JOB
     assert life.mine()[0].holds_data
     assert life.row_holds_data(life.Row(71, 4, "integrator", 1, 1, "fetch", command=command))
-    handle.kill()
-    handle.terminate()
+    for force in (handle.kill, handle.terminate):
+        with pytest.raises(life.SignalRefused, match="data holder 71"):
+            force()
     kill.assert_not_called()
     terminate.assert_not_called()
     assert "refusing to force" in caplog.text

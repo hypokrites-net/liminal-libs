@@ -408,8 +408,8 @@ def test_a_ledger_whose_folder_cannot_be_made_lets_its_thread_lock_go(tmp_path):
 
 def test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_its_own(tmp_path):
     """1.109.0 (item 14): the lock file names its holder; a second process waits while that one runs, however long
-    past LOCK_WAIT_S (a starved core), takes it at once from one gone, and from an older library's file that names
-    none after LOCK_WAIT_S; a hold's end never removes a lock another took meanwhile. By order: a stand-in clock."""
+    past LOCK_WAIT_S (a starved core), takes it at once from one gone, and waits for an unidentified writer.
+    A hold's end never removes a lock another took meanwhile. By order: a stand-in clock."""
     path = tmp_path / "processes" / "here.json"
     lock = path.with_name("here.json.lock")
     table = FakeTable([Proc(ME, 1, "x", "me", 5)])
@@ -434,11 +434,12 @@ def test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_it
         waits.clear()
         second.forget(7101)
         assert waits == [] and not lock.exists()
-    # an older library's empty lock file: taken once LOCK_WAIT_S has passed
+    # The writer may still be publishing its identity.
     lock.write_text("")
     start = clock.now
     second.rows()
-    assert clock.now - start > lifecycle.LOCK_WAIT_S and not lock.exists()
+    assert clock.now - start > lifecycle.LOCK_WAIT_S and lock.exists() and "busy" in second.error
+    lock.unlink()
     # Even a stale table cannot steal the OS lock.
     held = first._held()
     held.__enter__()

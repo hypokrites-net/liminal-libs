@@ -58,8 +58,8 @@ PROOF_HEADER = "X-Liminal-Proof"  # a signal's or an ask's proof of this user's 
 PROOF_WORDS = b"liminal-signal 1"
 STEP_S = 0.1  # between two looks at processes that are ending
 LEDGER_VAR = "LIMINAL_PROCESS_LEDGER"  # the ledger's file, named outright (a test's)
-LOCK_WAIT_S = 2.0  # the ledger's lock file is waited for this long, then taken as left by a process that ended
 # Retained for compatibility. A live writer never loses ownership on a timer.
+LOCK_WAIT_S = 2.0
 LOCK_HELD_MOST_S = 120.0
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 JOB_KILL_ON_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -682,11 +682,13 @@ def _said(lock: Path) -> str | None:
 
 
 def _unlink_if(lock: Path, said: str | None) -> None:
-    """The lock file removed while it still says `said` (a hold's own, or the one found left): never one that another
-    hold wrote meanwhile. One that could not be read is removed as it is."""
-    if said is not None and _said(lock) not in (said, None):
-        return
-    lock.unlink(missing_ok=True)
+    """Remove only the exact marker we observed."""
+    if said is not None and _said(lock) == said:
+        lock.unlink(missing_ok=True)
+
+
+# Across Ledger instances, remember only completed holds whose cleanup failed.
+_left_markers = {}
 
 
 class Ledger:
@@ -746,8 +748,7 @@ class Ledger:
             lock = self.path.with_name(self.path.name + ".lock")
             me = os.getpid()
             mark = f"{me} {self.table.started(me)} {threading.get_ident()}-{time.time_ns()}"
-            seen, since = None, self._clock()
-            deadline = since + 5
+            deadline = self._clock() + 5
             while True:
                 try:
                     fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -756,11 +757,8 @@ class Ledger:
                     if self._clock() >= deadline:
                         raise TimeoutError("process ledger marker busy")
                     said = _said(lock)
-                    if said != seen:
-                        seen, since = said, self._clock()
-                    # Only writers holding this same OS lock publish three-part tokens.
-                    current = re.fullmatch(r"\d+ (?:\d+|None) \d+-\d+", said or "")
-                    if current or self._holder_gone(said, self._clock() - since):
+                    # Main writes the same token without taking the OS lock.
+                    if _left_markers.get(lock) == (me, said) or self._holder_gone(said):
                         _unlink_if(lock, said)
                     else:
                         self._sleep(0.02)
@@ -769,18 +767,21 @@ class Ledger:
                     marker.write(mark)
                 yield
             finally:
-                _unlink_if(lock, mark)
+                try:
+                    _unlink_if(lock, mark)
+                except OSError:
+                    _left_markers[lock] = (me, mark)
+                    raise
+                _left_markers.pop(lock, None)
 
-    def _holder_gone(self, said: str | None, waited: float) -> bool:
-        """Whether the lock file's holder (its words, `said`, unchanged for `waited` seconds) is gone: the process it
-        names no longer runs, or another one runs under its id; one that names none (an older library's empty file,
-        or words not yet written) once LOCK_WAIT_S has passed."""
+    def _holder_gone(self, said: str | None) -> bool:
+        """An incomplete marker may belong to a writer still publishing its identity."""
         parts = (said or "").split()
         try:
             pid = int(parts[0])
             started = None if parts[1] == "None" else int(parts[1])
         except (IndexError, ValueError):
-            return waited > LOCK_WAIT_S
+            return False
         if not self.table.alive(pid):
             return True
         return started is not None and self.table.started(pid) not in (None, started)
@@ -1068,7 +1069,8 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     end_trees), and never in a job that ends it with its owner (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE): tied or not, it
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
     allow it or the suspended retry is verified outside all jobs), and on Linux no PR_SET_PDEATHSIG.
-    A returned holder refuses kill() and Windows terminate(). Use end_child for a checked shutdown report."""
+    A returned holder raises SignalRefused on kill() and Windows terminate().
+    Use end_child for a checked shutdown report."""
     supplied = kwargs.get("env")
     kwargs["env"] = command_env(supplied)
     if kind == "host" and supplied is not None and "LIMINAL_DB" in supplied:
@@ -1171,7 +1173,9 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
         # Popen.kill (and Windows terminate) would bypass the holder veto.
         # Install only after resume, so a failed suspended launch can be discarded.
         def refuse_force():
-            logging.getLogger(__name__).warning("refusing to force data holder %s", pid)
+            message = f"refusing to force data holder {pid}"
+            logging.getLogger(__name__).warning(message)
+            raise SignalRefused(message)
 
         child.kill = refuse_force
         if nt:
