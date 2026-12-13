@@ -279,6 +279,10 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
             trap cleanup EXIT
             exit 1
         fi
+        root=/sys/fs/cgroup
+        if [ "$(stat -fc %T /sys/fs/cgroup)" != cgroup2fs ]; then
+            root=/sys/fs/cgroup/unified
+        fi
         for attempt in $(seq 60); do
             left=
             for u in $targets; do
@@ -292,7 +296,11 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
                     else
                         group=$(systemctl show -p ControlGroup --value "$u")
                         if [ -n "$group" ]; then
-                            if ! members=$(cat "/sys/fs/cgroup$group/cgroup.procs"); then
+                            if [ ! -d "$root" ]; then
+                                echo "$u left (cgroup v1 layout not supported)" >&2
+                                exit 1
+                            fi
+                            if ! members=$(cat "$root$group/cgroup.procs"); then
                                 left="$left $u (cannot read cgroup)"
                             else
                                 if [ -n "$members" ]; then

@@ -17,7 +17,8 @@ class Break(Exception):
 
 
 class Guest:
-    def __init__(self, states=("activating", "deactivating", "inactive"), versions=("28.1", "28.0")):
+    def __init__(self, states=("activating", "deactivating", "inactive"), versions=("28.1", "28.0"),
+                 mount="/sys/fs/cgroup"):
         self.states = iter(states)
         self.state = "activating"
         self.versions = iter(versions)
@@ -27,7 +28,8 @@ class Guest:
         self.unit_props = {}
         self.props = {"KillMode": "control-group", "KillSignal": "15"}
         self.cgroups = {"docker.service": "/system.slice/docker.service"}
-        self.procs = {"/sys/fs/cgroup/system.slice/docker.service/cgroup.procs": "42\n43"}
+        self.mount = mount
+        self.procs = {f"{mount}/system.slice/docker.service/cgroup.procs": "42\n43"} if mount else {}
         self.survivors = ""
         self.files = {}
         self.writes = []
@@ -66,8 +68,8 @@ class Guest:
                     self.state = next(self.states, self.state)
                     if "docker.socket" not in self.jobs:
                         self.state = "activating"
-                    if self.state in ("inactive", "failed") and unit in self.cgroups:
-                        path = f"/sys/fs/cgroup{self.cgroups[unit]}/cgroup.procs"
+                    if self.state in ("inactive", "failed") and unit in self.cgroups and self.mount:
+                        path = f"{self.mount}{self.cgroups[unit]}/cgroup.procs"
                         self.procs[path] = self.survivors
                 return self.state
             value = self.props.get(prop, "yes" if prop == "SendSIGKILL" else "")
@@ -116,6 +118,9 @@ class Guest:
             self.container = ""
         elif cmd == "seq":
             return " ".join(map(str, range(1, int(args[0]) + 1)))
+        elif cmd == "stat":
+            assert args == ["-fc", "%T", "/sys/fs/cgroup"]
+            return "cgroup2fs" if self.mount == "/sys/fs/cgroup" else "tmpfs"
         elif cmd == "cat":
             if args == ["/proc/1/comm"]:
                 return "systemd"
@@ -164,6 +169,8 @@ class Guest:
                 return True
             return False
         args = shlex.split(self.expand(expr))[1:-1]
+        if args[:2] == ["!", "-d"]:
+            return args[2] not in ("/sys/fs/cgroup", self.mount)
         if len(args) == 2:
             op, value = args
             return {"-S": True, "-z": not value, "-n": bool(value)}[op]
@@ -310,6 +317,17 @@ def test_terminal_unit_with_survivors_is_left(state):
     guest.survivors = "43"
     assert not guest.run() and "drained" not in guest.output
     assert "left" in guest.output[0] and "docker.service" in guest.output[0]
+
+
+def test_hybrid_cgroup_mount():
+    guest = Guest(mount="/sys/fs/cgroup/unified")
+    assert guest.run() and guest.output == ["drained"]
+
+
+def test_legacy_cgroup_layout_stops_polling():
+    guest = Guest(states=("inactive",), mount=None)
+    assert not guest.run() and guest.waited == 0
+    assert "docker.service left (cgroup v1 layout not supported)" in guest.output
 
 
 def test_unreadable_cgroup_is_left():
