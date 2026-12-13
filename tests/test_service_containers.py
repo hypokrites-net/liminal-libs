@@ -4621,7 +4621,7 @@ def test_a_log_its_engine_keeps_none_of_says_its_reason_masked_and_cut(world):
     assert "Hunter2Secret" not in said and len(why) <= CH.WHY_WORDS and why.endswith("…"), why
 
 @pytest.mark.parametrize("action", ["update", "expose", "rollback", "remove", "restart"])
-def test_second_stop_failure_restores_only_clean_parts(world, action):
+def test_second_stop_failure_leaves_dependents_down(world, action):
     spec = _with_agent()
     if action == "rollback":
         _updated(world, spec)
@@ -4630,10 +4630,12 @@ def test_second_stop_failure_restores_only_clean_parts(world, action):
         assert world.carry("install", spec_=spec)["ok"]
     before = _states(world)
     stops = []
+    starts = []
 
     def fail_second(args):
         stops.append(args[-1])
         if len(stops) == 2:
+            starts.extend(world.fake.argv_of("start"))
             raise TimeoutError("still saving")
 
     world.fake.before["stop"] = fail_second
@@ -4643,7 +4645,7 @@ def test_second_stop_failure_restores_only_clean_parts(world, action):
         kwargs = {"options": {"lan": True}}
     end = world.carry(action, **kwargs)
     assert not end["ok"] and "still saving" in " ".join(end["lines"]), end["lines"]
-    assert _states(world) == before
-    starts = [args[-1] for args in world.fake.argv_of("start")]
-    assert stops[0] in starts and stops[1] not in starts
+    assert _states(world)[stops[0]][0] == "exited"
+    assert _states(world)[stops[1]] == before[stops[1]]
+    assert world.fake.argv_of("start") == starts
     assert all(action != "let_go" for action, _ in world.wsl.asked)

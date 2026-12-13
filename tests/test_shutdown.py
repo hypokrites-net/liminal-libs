@@ -549,7 +549,7 @@ def test_a_child_that_cannot_be_resumed_is_ended_never_left_suspended(monkeypatc
 
     monkeypatch.setattr(lifecycle.os, "name", "nt")
     with pytest.raises(OSError, match="could not be resumed"):
-        lifecycle.spawn(["x"], owner="o", kind="k", popen=lambda a, **k: Child(), ledger=MemoryLedger(),
+        lifecycle.spawn(["x"], owner="o", kind="k", holds_data=False, popen=lambda a, **k: Child(), ledger=MemoryLedger(),
                         job=lifecycle.JobTie(K32(), Nt()))
     assert Child.killed
 

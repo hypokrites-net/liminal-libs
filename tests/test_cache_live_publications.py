@@ -296,3 +296,14 @@ def test_with_the_switch_off_nothing_is_cached_and_everything_is_written_as_befo
     assert len(gdb.items_held("test-press", ["a1", "b2"])) == 2
     assert store.pulls() == [] and not pulls.cache_dir(store).exists()
     gdb.close()
+
+
+def test_pending_replay_restores_ticks_without_claiming_the_gap(store, tmp_path):
+    rec = _recorder(tmp_path, [])
+    rec._buffer["coinbase", "BTCUSD"] = [_trade(1)]
+    copy = rec._save_pending()
+    new = _recorder(tmp_path, [])
+    new._recover_pending(store)
+    assert not copy.exists()
+    assert [row[7] for row in _stored_trades(store)] == ["t1"]
+    assert not new._since

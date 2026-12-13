@@ -14,9 +14,8 @@ So:
 - The plugin modes: ON_DEMAND, the only one allowed for now; SERVICE is named and refused (SERVICE_REFUSED).
 - The process ledger: every process the library starts for an app or a plugin (`spawn`) is written down with its
   owner, its id and its start time (a reused id is never taken for it), its kind and its command, in a small file per
-  machine under the data folder. On Windows a child is put in a job object of its owner's that ends it when the owner
-  ends, however the owner ends (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE); on Linux it starts in a session of its own and is
-  sent SIGTERM when its owner ends (PR_SET_PDEATHSIG). What fails there is noted, never fatal.
+  machine under the data folder. Windows kill-on-close ties require an explicit nonwriter declaration.
+  Linux tied children use PR_SET_PDEATHSIG where available.
 - `end_trees`: processes ended with everything they started, found by parent in a process table and checked by start
   time before each signal: TERM, and what has not ended in its time reported, not killed; KILL only when asked for
   outright (liminal-stop --kill, an explicit Signal.KILL), and never to a process that holds data.
@@ -70,7 +69,7 @@ PR_SET_PDEATHSIG = 1
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # a data holder leaves its starter's jobs (one that ends them with it) (1.88.4)
 IN_STARTERS_JOB = "in its starter's job: it allows no breakaway"  # a data holder's tie, when it could not leave them
 DATA_KINDS = ("mongod",)  # a ledger row of these kinds holds data (1.88.4)
-DATA_OWNERS = ("host:mongo", "charts")  # Charts commands can open the store after launch.
+DATA_OWNERS = ("host:mongo", "charts", "integrator")  # can open stores after launch
 DATA_EXES = ("mongod", "mongod.exe")  # a process running these holds data, written in the ledger or not
 KILL_HINT = "run again with --kill to force what holds no data"
 
@@ -194,10 +193,34 @@ def _told(obj, sig: Signal, deadline: float, sender) -> str:
     return "nothing"
 
 
-def _timed_worker_may_exit(obj):
-    # Never abandon a close in a process known to hold files. Plugin nodes also
-    # run their own supervised non-daemon worker for the entire close.
-    return not (getattr(obj, "holds_data", False) is True or _holder_pid == os.getpid())
+GRACE_S = 2.5  # ... and this much more before one still at it is taken for late
+
+
+class _CloseWorker(threading.Thread):
+    """A close may be writing even when the app has never opened a store."""
+
+    def __init__(self, name, target):
+        super().__init__(target=target, name=f"liminal-signal-{name}", daemon=False)
+
+
+def _wait_for_closes(timeout=GRACE_S):
+    """One shared exit budget. Never detach a possible writer from Python's join."""
+    deadline = time.monotonic() + timeout
+    survivors = []
+    for worker in threading.enumerate():
+        if isinstance(worker, _CloseWorker) and worker is not threading.current_thread():
+            worker.join(max(0, deadline - time.monotonic()))
+            if worker.is_alive():
+                survivors.append(worker.name)
+    if survivors:
+        logging.getLogger(__name__).error("late close workers still running at exit: %s", ", ".join(survivors))
+    return survivors
+
+
+# Ordinary atexit callbacks run too late to diagnose a blocked join. Use
+# CPython's pre-join hook when present, without modifying its join set.
+if hasattr(threading, "_register_atexit"):
+    threading._register_atexit(_wait_for_closes)
 
 
 def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", within: bool = False,
@@ -223,12 +246,12 @@ def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", with
     if within:
         # what it is given, read before it starts: a stand-in clock its own end moves would otherwise leave it none
         given = left(deadline, clock)
-        worker = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=_timed_worker_may_exit(obj))
+        worker = _CloseWorker(name, run)
         worker.start()
         worker.join(given)
         if worker.is_alive():
             asked = end_owned(name, Signal.TERM, deadline_in(0))
-            return {"name": name, "how": "late", "why": _late_why(asked, "its deadline"), "processes": asked}
+            return {"name": name, "how": "late", "why": _late_why(name, asked, "its deadline"), "processes": asked}
     else:
         run()
     if "refused" in box:
@@ -239,15 +262,15 @@ def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", with
     return {"name": name, "how": how, "why": "it has nothing to end" if how == "nothing" else ""}
 
 
-def _late_why(asked: list[dict], within: str) -> str:
+def _late_why(name, asked: list[dict], within: str) -> str:
     """What a late object is told it came to (1.88.4): what it started asked again, and how much of it still runs."""
+    logging.getLogger(__name__).warning("late close worker %s still running after %s", name, within)
     still = sum(1 for r in asked if r.get("how") == "left")
     return (f"it did not end within {within}: what it started was asked again (TERM) and left as it is, not killed "
             f"({len(asked)} processes, {still} still running)")
 
 
 PLUGINS_DEADLINE_S = 10.0  # an app's plugins told TERM together are given this long in all (1.87.0)
-GRACE_S = 2.5  # ... and this much more before one still at it is taken for late
 
 
 def deliver_all(items, sig: Signal, deadline: float, sender=None, grace: float = GRACE_S,
@@ -265,7 +288,7 @@ def deliver_all(items, sig: Signal, deadline: float, sender=None, grace: float =
         def run(name=name, obj=obj) -> None:
             box[name] = deliver(obj, sig, deadline, sender=sender, name=name)
 
-        t = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=_timed_worker_may_exit(obj))
+        t = _CloseWorker(name, run)
         t.start()
         threads.append((name, t))
     for _, t in threads:
@@ -278,7 +301,7 @@ def deliver_all(items, sig: Signal, deadline: float, sender=None, grace: float =
         if t.is_alive():
             asked = end_owned(name, Signal.TERM, deadline_in(0))
             out.append({"name": name, "how": "late", "processes": asked,
-                        "why": _late_why(asked, "the deadline and its grace")})
+                        "why": _late_why(name, asked, "the deadline and its grace")})
         else:
             out.append(box.get(name) or {"name": name, "how": "failed", "why": "it said nothing"})
     return out
@@ -638,6 +661,10 @@ def _unlink_if(lock: Path, said: str | None) -> None:
     lock.unlink(missing_ok=True)
 
 
+# Only reclaim a completed writer's exact token under the same OS lock.
+_left_markers = {}
+
+
 class Ledger:
     """The ledger's file: read, written whole (a temporary file put in place), one process at a time (a lock file
     beside it). A row whose process is gone, or whose id is another process's now, is dropped when read."""
@@ -707,7 +734,7 @@ class Ledger:
                     said = _said(lock)
                     if said != seen:
                         seen, since = said, self._clock()
-                    if self._holder_gone(said, self._clock() - since):
+                    if (said and _left_markers.get(lock) == (me, said)) or self._holder_gone(said, self._clock() - since):
                         _unlink_if(lock, said)
                     else:
                         self._sleep(0.02)
@@ -716,7 +743,12 @@ class Ledger:
                     marker.write(mark)
                 yield
             finally:
-                _unlink_if(lock, mark)
+                try:
+                    _unlink_if(lock, mark)
+                except OSError:
+                    _left_markers[lock] = (me, mark)
+                    raise
+                _left_markers.pop(lock, None)
 
     def _holder_gone(self, said: str | None, waited: float) -> bool:
         """Whether the lock file's holder (its words, `said`, unchanged for `waited` seconds) is gone: the process it
@@ -761,7 +793,7 @@ class Ledger:
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.write_text(str(born) if born is not None else "", encoding="ascii")
             except OSError as error:
-                logging.getLogger(__name__).error("cannot mark holder %s: %s", pid, error)
+                raise OSError(f"cannot mark holder {pid}: {error}") from error
 
     def _veto(self, pid):
         return self.path.with_name(f"{self.path.name}.{pid}.holder")
@@ -955,6 +987,13 @@ class JobTie:
                 k32.CloseHandle(opened)
 
 
+def _outside_jobs(child):
+    kernel = _kernel32()
+    inside = ctypes.c_int()
+    return bool(kernel and kernel.IsProcessInJob(ctypes.c_void_p(int(child._handle)), None,
+                                                ctypes.byref(inside)) and not inside.value)
+
+
 _JOB = JobTie()
 _REAL_POPEN = subprocess.Popen
 
@@ -986,17 +1025,17 @@ _MINE_LOCK = threading.Lock()
 
 
 def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | None = None, popen: Callable | None = None,
-          job: JobTie | None = None, libc=None, holds_data: bool = False, **kwargs) -> subprocess.Popen:
+          job: JobTie | None = None, libc=None, holds_data: bool | None = None, **kwargs) -> subprocess.Popen:
     """A process started for `owner` (an app's or a plugin's name), of `kind`, written in the ledger. `tied` (the
-    default): it ends with this process (Windows: this process's job object; Linux: PR_SET_PDEATHSIG, and a session of
-    its own so its tree can be signalled as one). Not tied: a process meant to outlive its starter (a host started by
+    default): Windows requires explicit holds_data=False for a kill-on-close job. Linux uses PR_SET_PDEATHSIG
+    and a session of its own so its tree can be signalled as one. Not tied: a process meant to outlive its starter (a host started by
     a client, mongod), written down all the same so the stop command finds it. Popen's own arguments are passed as
     given (creationflags, start_new_session ...); windowless on Windows unless said otherwise.
 
     `holds_data` (1.88.4; mongod, the MongoDB host, a server that keeps data): written so in its row (never forced by
     end_trees), and never in a job that ends it with its owner (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE): tied or not, it
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
-    allow it: otherwise launch is refused), and on Linux no PR_SET_PDEATHSIG."""
+    allow it or the suspended retry is verified outside all jobs), and on Linux no PR_SET_PDEATHSIG."""
     supplied = kwargs.get("env")
     kwargs["env"] = command_env(supplied)
     if kind == "host" and supplied is not None and "LIMINAL_DB" in supplied:
@@ -1005,10 +1044,12 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     popen = popen or subprocess.Popen
     nt = os.name == "nt"
     tie = ""
+    # First open is too late to undo job membership.
+    may_write = holds_data is not False
     holds_data = holds_data or kind in DATA_KINDS or owner in DATA_OWNERS
-    if holds_data:
+    if holds_data or (nt and may_write):
         tied = False  # never ended with its owner: what it holds is secured by its own clean shutdown alone
-    if nt and holds_data and job is not None and job.kill_on_close:
+    if nt and not tied and job is not None and job.kill_on_close:
         raise ValueError("a database owner requires a job without kill-on-close")
     if nt:
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | NO_WINDOW
@@ -1033,17 +1074,37 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     suspended = bool(holder is not None and holder.can_resume())
     if suspended:
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | CREATE_SUSPENDED
-    if nt and holds_data:
+    if nt and not tied:
         # Refuse an inherited job that may kill the child when the parent exits.
         kwargs["creationflags"] |= CREATE_BREAKAWAY_FROM_JOB
-    child = popen(args, **kwargs)
+    if nt and holds_data and holder is not None and not suspended:
+        raise OSError("cannot safely register holder before resume")
+    retry = False
     try:
+        child = popen(args, **kwargs)
+    except PermissionError:
+        if not nt or tied or not suspended:
+            raise
+        # Silent breakaway can release children without the flag. Verify
+        # actual membership before assigning our own non-killing job.
+        kwargs["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+        child = popen(args, **kwargs)
+        retry = True
+    try:
+        if retry and not _outside_jobs(child):
+            raise PermissionError("unsafe inherited job: launch refused before resume")
         if holder is not None:
             tie = holder.tie(child)
         if not tied:
             tie = (f"{tie}; " if tie else "") + "untied: it outlives its starter by design"
         pid = getattr(child, "pid", None)
         started = _proc.started(pid) if type(pid) is int else None
+        if started is None and type(pid) is int and holds_data:
+            for delay in (0.025, 0.1):
+                time.sleep(delay)
+                started = _proc.started(pid)
+                if started is not None:
+                    break
         if started is None and suspended and holds_data:
             raise OSError(f"{owner}'s {kind} pid {pid}: start time unknown")
         if started is not None:
@@ -1071,6 +1132,16 @@ def mine(owner: str | None = None) -> list[Row]:
     """What this process started (spawn) for `owner` (None: for anyone)."""
     with _MINE_LOCK:
         return [r for r in _MINE.values() if owner is None or r.owner == owner]
+
+
+def end_child(child, *, table=None, ledger=None, killer=None):
+    """Replacement for child.kill() with launch identity and the locked holder veto."""
+    with _MINE_LOCK:
+        row = _MINE.get(child.pid)
+    if row is None or child.poll() is not None or not _same(_table(table), row.as_proc()):
+        return []
+    return end_trees([row.as_proc()], Signal.KILL, 0, table=table, ledger=ledger,
+                     killer=killer, rows=[row], protect={os.getpid()})
 
 
 def end_owned(owner: str | None, sig: Signal, deadline: float, *, table=None, killer=None, ledger: Ledger | None = None,

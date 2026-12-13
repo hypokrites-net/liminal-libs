@@ -160,7 +160,8 @@ def test_a_stand_in_environment_is_all_the_code_reads_of_this_processs(request, 
     home = dict.fromkeys(HOMES, str(tmp_path / "home"))  # where `~` is read from: the test's own folder
     from liminal_libs.logbook.pytest_plugin import GUARD_VARS  # (1.116.0: the log's guard, the run's own folders)
 
-    its_own = dict(os.environ) == {**STAND_IN, **home, hostbook.VARIABLE: "shown", **GUARD_VARS}
+    ledger = {"LIMINAL_PROCESS_LEDGER": str(tmp_path / "processes" / "test.json")}
+    its_own = dict(os.environ) == {**STAND_IN, **home, **ledger, hostbook.VARIABLE: "shown", **GUARD_VARS}
     assert its_own  # its own pairs, its home, the hosts' guard's and the log's guard's, and nothing else
     allowed = {k: STAND_IN[k] for k in ("PATH", "LANG", "USERNAME")}
     a_childs = children.environment(children.Launch(("tool",))) == {**allowed, **home}

@@ -137,7 +137,7 @@ def test_every_raw_start_supplies_an_environment_and_new_sites_need_review():
                            for k in node.keywords), (name, node.lineno)
     assert sites == {
         "apps/codebase.py": 1, "console.py": 1, "dkim.py": 1, "dns.py": 1, "docker.py": 1, "ebpf/watch.py": 1,
-        "lifecycle.py": 3, "linuxsys/__init__.py": 2, "machines/ai.py": 1, "machines/autostart.py": 1,
+        "lifecycle.py": 4, "linuxsys/__init__.py": 2, "machines/ai.py": 1, "machines/autostart.py": 1,
         "machines/children.py": 4, "machines/download.py": 1, "machines/gpu.py": 1, "machines/harness.py": 3,
         "machines/keep.py": 1, "machines/linux.py": 1, "machines/terminal.py": 1, "machines/wsl.py": 2,
         "netpath.py": 2, "proc.py": 1, "proctree.py": 3, "provenance.py": 2, "storage/link.py": 1,

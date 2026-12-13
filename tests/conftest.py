@@ -332,6 +332,8 @@ def stand_in_environment(monkeypatch, no_real_hosts, tmp_path):
     from liminal_libs import hostbook
 
     stand_in = Environment(STAND_IN)
+    # Database opens register a holder. Never target an installed app's ledger.
+    stand_in["LIMINAL_PROCESS_LEDGER"] = str(tmp_path / "processes" / "test.json")
     stand_in.update(dict.fromkeys(HOMES, str(tmp_path / "home")))
     stand_in[hostbook.VARIABLE] = os.environ[hostbook.VARIABLE]  # (no_real_hosts set it in the real one before)
     stand_in[CURRENT] = os.environ[CURRENT]  # (pytest set it there before any fixture: without it, no stand-in)

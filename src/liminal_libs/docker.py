@@ -34,7 +34,14 @@ def stop_container(run, name, seconds):
         run("stop", "--signal", "TERM", "-t", "-1", name, timeout=float(seconds))
     else:
         # Older stop implementations arm a KILL timer. Send only TERM and bound the waiter.
-        run("kill", "--signal", "TERM", name, timeout=float(seconds))
+        try:
+            run("kill", "--signal", "TERM", name, timeout=float(seconds))
+        except Exception:
+            # It may have exited between discovery and TERM. Require positive evidence.
+            state = run("inspect", "--format", "{{.State.Status}}", name, timeout=float(seconds))
+            if state.strip() in ("created", "exited", "dead"):
+                return
+            raise
         run("wait", name, timeout=float(seconds))
 
 

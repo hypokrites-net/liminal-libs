@@ -153,6 +153,18 @@ def start(data_dir: Path, wait_s: float = START_WAIT_S) -> int | None:
         (data_dir / MONGO).mkdir(parents=True, exist_ok=True)
         (data_dir / "logs").mkdir(parents=True, exist_ok=True)
         pid = _spawn(args(data_dir))
+        # Keep independent provenance even when the shared process ledger
+        # cannot be read. Never infer ownership from an answering port.
+        from . import lifecycle
+
+        launch = next((r for r in lifecycle.mine("host:mongo") if r.pid == pid and r.kind == "mongod"), None)
+        if launch:
+            try:
+                lifecycle.Ledger(data_dir / "mongo-launch.json").add(launch)
+            except (OSError, ValueError, TypeError) as error:
+                # The server has started. Keep supervising it even if the
+                # independent copy cannot be published.
+                CURRENT(f"mongo: cannot save backup launch identity: {error}")
         return pid if _answers(wait_s) else _fail(data_dir)
     finally:
         proc.release(lock)
@@ -249,6 +261,16 @@ GONE_PINGS = 3  # pings in a row that must fail before the keeper takes the serv
 GONE_GRACE_S = 10.0  # ... and for at least this long
 
 
+def _birth(started, pid):
+    for delay in (0, 0.025, 0.1):
+        if delay:
+            time.sleep(delay)
+        value = started(pid)
+        if value is not None:
+            return value
+    return None
+
+
 def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, answers=None, ender=None,
          alive=None, started_of=None, clock=time.monotonic, every: float | None = None) -> None:
     """Monitor availability. Only end a verified launch, including one whose keeper is gone."""
@@ -263,12 +285,9 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
     pid = starter(data_dir)
 
     def birth(process):
-        for _ in range(3):
-            value = started_of(process)
-            if value is not None:
-                return value
-        return None
+        return _birth(started_of, process)
 
+    claim = None
     born = birth(pid) if pid else None
     if ender is None:
         from . import lifecycle
@@ -276,7 +295,11 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
         launched = next((r for r in lifecycle.mine("host:mongo") if r.pid == pid and r.started == born
                          and r.kind == "mongod"), None)
         if pid is None:
-            for row in lifecycle.Ledger().rows():
+            rows = lifecycle.Ledger().rows()
+            backup = data_dir / "mongo-launch.json"
+            if backup.exists():
+                rows.extend(lifecycle.Ledger(backup).rows())
+            for row in rows:
                 if row.owner != "host:mongo" or row.kind != "mongod" or not row.command:
                     continue
                 if alive(row.owner_pid) and (row.owner_started is None or birth(row.owner_pid) in (None, row.owner_started)):
@@ -288,7 +311,11 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
                     continue
                 if (folder.resolve() == (data_dir / MONGO).resolve() and number == port()
                         and row.started is not None and birth(row.pid) == row.started):
-                    launched, pid, born = row, row.pid, row.started
+                    # One adopter across processes, held through shutdown.
+                    lock = data_dir / "mongo-adoption.lock"
+                    if proc.acquire(lock):
+                        claim = lock
+                        launched, pid, born = row, row.pid, row.started
                     break
 
         def ender():
@@ -298,13 +325,13 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
             return globals()["stop"](log=log, shutdown=lambda: _asked_down(port(), pid, expected)[1])
 
     status = f"monitoring pid {pid}" if pid else "observing unowned server"
-    log(f"host mongo: {status} on {HOST}:{port()}")
 
     def ours_alive() -> bool:
         return bool(pid) and born is not None and alive(pid) and birth(pid) == born
 
     misses, since = 0, None
     try:
+        log(f"host mongo: {status} on {HOST}:{port()}")
         while not stop.wait(every):
             if answers():
                 misses, since = 0, None
@@ -321,6 +348,9 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
                 log("host mongo: the server is still running after its shutdown: left running, not killed")
         except Exception as e:  # noqa: BLE001 - said; the keeper ends all the same
             log(f"host mongo: the server did not shut down cleanly: {type(e).__name__}: {e}")
+        finally:
+            if claim:
+                proc.release(claim)
 
 
 STOP_WAIT_S = 60.0  # what the server's own shutdown is given for its process to exit (1.88.4; 10 s and a kill before)
@@ -409,11 +439,7 @@ def _asked_down(on_port: int | None = None, pid: int | None = None, expected=Non
             opts = c.admin.command("getCmdLineOpts")
             argv = opts.get("argv") or []
             dbpath = opts.get("parsed", {}).get("storage", {}).get("dbPath")
-            current = proc.started(pid)
-            for _ in range(2):
-                if current is not None:
-                    break
-                current = proc.started(pid)
+            current = _birth(proc.started, pid)
             if (not argv or not dbpath or Path(argv[0]).resolve() != executable.resolve()
                     or Path(dbpath).resolve() != folder.resolve() or current != born):
                 return False, None

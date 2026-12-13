@@ -499,7 +499,7 @@ def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     ledger = MemoryLedger(FakeTable([Proc(8001, ME, "x", "c", 3)]))
     monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 3)
     monkeypatch.setattr(lifecycle.os, "name", "nt")
-    child = lifecycle.spawn(["worker", "--port", "1"], owner="demo", kind="worker", popen=popen, ledger=ledger,
+    child = lifecycle.spawn(["worker", "--port", "1"], owner="demo", kind="worker", holds_data=False, popen=popen, ledger=ledger,
                             job=lifecycle.JobTie(k32, Nt()), creationflags=0x8)
     # 1.87.0: started suspended, put in the job, then let run, so what it starts at once (the venv's redirector's
     # base interpreter) is in the job too

@@ -2998,18 +2998,15 @@ class ContainerHost(MachinePlugin):
         return {"said": f"{sid} runs on {t.id}", "ok": True}
 
     def _do_stop(self, work, t, rt, spec, sid):
-        ran = []
         try:
             for part in reversed(spec.parts if spec else ()):
                 cname = C.container_name(sid, part.name)
                 st = rt.state(cname) or {}
                 if st.get("state") in RUNNING:
                     _stop_checked(rt, cname, part.stop_s)
-                    ran.append((cname, part))
                     work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
         except StopFailed as error:
-            work.line(str(error))
-            self._started_again(work, t, rt, sid, ran)
+            work.line(f"{error}. Stop unconfirmed, leaving stopped parts down")
             raise
         self._let_go(t, sid, work.line)
         return {"said": f"{sid} stopped on {t.id}", "ok": True}
@@ -3706,6 +3703,9 @@ class ContainerHost(MachinePlugin):
                               "over it before that")
                     continue
             back = f"undone: {aside} named back {cname}" if s["renamed"] else ""
+            if retain:
+                work.line(f"{back or cname}: stop unconfirmed, no restart")
+                continue
             if not s["ran"]:
                 if back:
                     work.line(f"{back}: left stopped, as it was")
@@ -3813,8 +3813,7 @@ class ContainerHost(MachinePlugin):
             else:
                 work.check()  # the last look for a Cancel before the swap
         except StopFailed as error:
-            work.line(str(error))
-            self._started_again(work, t, rt, sid, ran)
+            work.line(f"{error}. Stop unconfirmed, leaving stopped parts down")
             raise
         except BaseException:
             if began:  # a volume may hold the backup: never started again on it; said in the refusal
@@ -4036,8 +4035,7 @@ class ContainerHost(MachinePlugin):
                 self._wait_healthy(work, t, rt, spec, part, cname)
             self._proven(work, rt, sid, [part.name for part in spec.parts])  # 1.111.0: made again, and it answered
         except StopFailed as error:
-            work.line(str(error))
-            self._started_again(work, t, rt, sid, ran)
+            work.line(f"{error}. Stop unconfirmed, leaving stopped parts down")
             raise
         except BaseException:
             # 1.111.0: what the firewall opened for it is closed again (an Expose… that closes opened nothing); its
@@ -4078,8 +4076,7 @@ class ContainerHost(MachinePlugin):
                 removed.append(cname)
                 work.line(f"{cname} removed (never its volumes)")
         except StopFailed as error:
-            work.line(str(error))
-            self._started_again(work, t, rt, sid, ran)
+            work.line(f"{error}. Stop unconfirmed, leaving stopped parts down")
             raise
         except BaseException:
             if not removed:

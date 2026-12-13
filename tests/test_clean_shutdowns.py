@@ -307,7 +307,7 @@ def test_a_data_holder_is_never_in_a_kill_on_close_job_and_other_children_stay_t
     assert ledger.kept[0].holds_data and "untied" in ledger.kept[0].tie
     # a child holding no data stays tied: in the owner's job, which ends it with its owner
     calls.clear()
-    lifecycle.spawn(["x.exe"], owner="o", kind="k", popen=popen, ledger=ledger)
+    lifecycle.spawn(["x.exe"], owner="o", kind="k", holds_data=False, popen=popen, ledger=ledger)
     assert ("owner's", "limits", lifecycle.JOB_KILL_ON_CLOSE | lifecycle.JOB_BREAKAWAY_OK) in calls
     assert not made[-1]["creationflags"] & lifecycle.CREATE_BREAKAWAY_FROM_JOB
 

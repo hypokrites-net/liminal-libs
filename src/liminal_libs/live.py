@@ -806,6 +806,20 @@ class Recorder:
             if before_ms is None or minute < before_ms // PULL_MS:
                 self._end_pull(store, source)
 
+    def _recover_pending(self, store):
+        """Replay oldest first. Upserts can repeat after a crash before unlink."""
+        path = Path(self.db_path)
+        prefix = f"pending-trades-{path.name}-"
+        files = [p for p in path.parent.glob("pending-trades-*.json")
+                 if p.stem.rpartition("-")[0] + "-" == prefix]
+        for pending in sorted(files, key=lambda p: p.stat().st_mtime_ns):
+            batch = {(source, ticker): trades for source, ticker, trades
+                     in json.loads(pending.read_text(encoding="ascii"))}
+            # No coverage claim for the gap between recorder sessions.
+            self._store(store, batch, {}, {}, {}, int(time.time() * 1000))
+            pending.unlink()
+            self.log(f"live: recovered trades from {pending.name}")
+
     def settle_cache(self, store) -> None:
         """At the start: what an earlier recorder left in the fetch cache (a crash in the middle of a minute) closed
         and its trades loaded (auditing.recover), then the feeds' pulls not audited yet audited. A database busy
@@ -851,6 +865,7 @@ class Recorder:
         boats = pubs = None
         with Store(self.db_path, ticks=True) as store:
             self.settle_cache(store)
+            self._recover_pending(store)
             try:
                 for stream in self.streams:
                     threads[stream.source] = self._start_stream(stream)
