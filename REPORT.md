@@ -1,228 +1,79 @@
 BASE=fe651f3cb4d4922014146927e7fd822659b50889
 
-# T125d · D61 AI hook permissions · liminal-libs 1.122.0
+# T82 clean stops in liminal-libs 1.122.0
 
-## Reading
+The supplied worktree and its origin/main were already at 1a374d1. T125d there also uses 1.122.0 and REPORT.md. These commits use the requested fe651f3 base in a private copy on codex/T82-clean-stop. Reconcile both release entries, the version pin and the reports before landing on a newer base. Nothing was pushed.
 
-I read planning/AGENTS.md first, D61 and the user's answers in
-planning/liminal-project-plan.md, the AI and egress sections of the hosted
-isolation design and critique, docs/hosted.md and the T125b handoff at the base.
-I followed the library code below, Platform's list-argument dispatch and the
-concrete Python implementations in the sibling plugin repositories. The
-offline census imported the 16 classes below with this checkout first,
-blocked process starts and network access and read internal.hook_flags on
-every HOOKS name. No sibling repository was edited.
+Source references below are relative to src/liminal_libs. The new regression file is tests/test_clean_stop_contract.py unless another file is named. The behavior changes below apply to importers in the platform, integrator, charts, login apps and plugins. No dependency was added.
 
-## Requirements by plugin
+## 1. Holders and mixed process groups (cx-core-a-08, cx2-libs-17)
 
-Each flag requires a verified Login admin. **P** means SPAWNS_USER_PROGRAM
-and currently requires desktop. It covers host probes and preparation as
-well as starts. **F** means FETCHES_URL. A hook in both columns needs both.
-The audience rules still apply. This table lists effective flags, including
-inherited ones. The contract can name hooks absent from a concrete interface.
+At `lifecycle.py:490` and `stop.py:362`, direct PID stops of data holders are refused even with `--kill`. List mode stays read-only. Stop the owning service instead. During tree shutdown a surviving holder is reported as left after grace. The legacy force and named parameters cannot override this. TERM and KILL target individual verified processes. `OsKiller.end_job` at `lifecycle.py:373` refuses unverified jobs. A process that registers during grace is protected by the ledger lock at the final force decision. `end_trees` accepts an optional ledger for this check.
 
-| Plugins | P | F |
-| --- | --- | --- |
-| aider, codex-cli, opencode, goose, pi, continue | setup, run, status, refresh, install, uninstall, use, open, command | install, ask_models |
-| cursor, copilot | scan | scan |
-| claude, codex, grok | none | scan |
-| llamacpp, ollama, vllm, lmdeploy | setup, run, status, refresh, install, uninstall, add_instance, change_instance, remove_instance, set_key, forget_key, share, start, stop, boot, log_of, models, serving | install, add_instance, change_instance, models, models_of, try_it |
-| mcp (also inherits AiPlugin) | setup, run, status, refresh, rpc, add_command, change_server, remove_server, set_secret, forget_secret, look_tools, approve_tools, start_server, stop_server, install_server, uninstall_server | add_address, look_tools, start_server, install_server |
+Tests include `test_mixed_group_never_forces_child` and `test_holder_registering_during_grace_is_left`. See also `test_clean_shutdowns.py` (`test_a_data_holder_named_by_pid_refuses_force`, `test_with_kill_what_holds_no_data_is_forced_and_a_data_holder_never_is`) and `test_shutdown.py` (`test_the_stop_command_never_forces_an_unverified_job`).
 
-## Per-hook decisions and call paths
+## 2. Registration before database work
 
-Paths in the library are relative to src/liminal_libs. Plugin references
-use the package under the corresponding plugin-platform-*/src directory.
+At `lifecycle.py:723,748,918,1389`, registration preserves the launcher's metadata and protects the process for its lifetime. A first database open can now fail when the process cannot be identified or the ledger cannot be updated. Driver calls go through `open_database` in `baseline.py:392`, `hostbook.py:613`, `netbook.py:94`, `splitfeeds.py:56`, `machines/composite.py:117`, `machines/infrastore.py:296`, `storage/admin.py:98`, `storage/link.py:240,1159`, `storage/history.py:205,349` and `mongo.py:83`. Plugin nodes launch as holders (`nodes.py:344`). A known MongoDB owner is protected even if the caller omits the flag. On Windows, a suspended holder is registered before resume and a failed resume is reported with its PID and left suspended. Passing a kill-on-close job for a holder raises ValueError.
 
-### Shared reads and harnesses
+Tests include `test_registered_before_driver` for all three drivers and `test_holder_is_registered_before_resume_and_left_on_resume_failure` in `test_clean_shutdowns.py`.
 
-* `Plugin.ask` checks the offered interface and `asking.check_closed`.
-  `App.ask` also checks the audience. `App.authorize_hook` establishes admin
-  proof only for a flagged request. An outer hook that calls a protected
-  service needs a flag too. Both `Harness` asks use `AiPlugin._ask_app` to
-  pass a list to Platform and separate arguments to the library's App.
-* `AiPlugin.present → too_old → version_tuple` compares the library's version
-  with LIBS_FLOOR. No host inspection. `MachinePlugin.instances` returns
-  the empty tuple. This is the Docker contract, distinct from a model
-  server's kept instances. `Plugin.scan` and `Plugin.settings` are
-  NotImplementedError stubs here. The contract omits all three from
-  the AI machine interfaces. No scan program, folder argument or URL
-  exists on these paths. Leave those names and present unflagged.
-* `Harness.refresh → _forget_servers → AiPlugin.refresh → installed →
-  _keep_version → read_version`. The five plain harnesses inherit the
-  empty version reader. They inspect app/CURRENT and files. Aider checks
-  the virtual environment, Codex CLI its binary, OpenCode the binary and
-  rg, Goose its executable and Pi Node, rg and package metadata. The
-  shared hook really can execute a discovered program. llama.cpp's
-  release.py:450–465 calls short with version or --version and
-  --list-devices. Ollama's release.py:240–256,269–274 calls stream with
-  -v. P on AiPlugin. Check the installation folder including the implicit
-  default before discovery or the version reader's error handling.
-* `Harness.status → AiPlugin.base_status` inspects the install, mounts,
-  downloads and running windows. `running` polls tracked children and
-  can end expired MCP launch tokens. `_served` asks other plugins for
-  `serving`. `_terminal` searches PATH and follows the terminal link
-  on Linux. Windows checks the interactive desktop. Aider's main_more
-  (618–620) and Goose's (747–751) inspect the saved project for steering
-  files or plugins and skills. P on status. The existing `_steady`
-  wrapper returns an unavailable page before subclass code or the
-  fallback can probe the host during a direct hosted draw.
-* `command → _ready → installed, _kept, _folder, serving_of → _prepared
-  → _launch → launch → _shown`. The path passes through mounts.foreign
-  and isdir. Command returns start lines and host paths with placeholders,
-  issues no MCP token and starts no window. Launch preparation itself
-  can write configuration. Aider calls _write_config (535), Codex CLI
-  write_config (570), OpenCode _write on opencode.json (488), Goose
-  write_provider (654) and Pi write_files and place_tools (547–548).
-  Aider and Goose delegate their command overrides to the base. This
-  warrants desktop admin access. Check the folder before any inspection,
-  including None or blank, and recheck the effective path after reading
-  the login in case the process has switched to hosted.
+## 3. Runtime stops (cx-platform-infra-19)
 
-### Model servers
+At `machines/containerhost.py:846,991,2997,3571`, `Runtime.stop` retains its signature. An implementation must request graceful shutdown and raise on timeout. A false return, live instance or unconfirmed post-stop state fails the operation. Failed stops block swaps, restarts and release of the hold, including during rollback. `DockerRuntime.stop` at `machines/dockerruntime.py:553` and `Docker.stop` at `docker.py:214` request TERM with an unlimited daemon wait and a bounded client wait. The daemon cannot escalate on expiry. `Docker.remove(force=True)` now stops gracefully before plain removal. Missing containers still return False from `Docker.stop`. External runtime implementations need the same contract.
 
-* `Harness.ask_models → split_server → app.ask → ModelServer.models_of
-  → instance → asked(fresh=True) → look(endpoint(instance), instance)`.
-  F on both entry and service so authorization survives the handoff.
-  The harness passes an instance name. Only the model plugin builds
-  the address and reads its key. Reject local and found instances before
-  _live can read a pidfile or a subclass can inspect a local server.
-  `try_it → endpoint.chat` has the same restriction.
-* The base look uses GET /v1/models. The four server.py implementations
-  use the same Endpoint. llama.cpp checks /health and /props then /models
-  or /v1/models. Ollama reads /api/version, /api/tags, /api/ps and
-  optionally /api/status and POST /api/show. vLLM uses /version,
-  /v1/models and /health. LMDeploy uses /v1/models and /health. Its local
-  path can inspect logs and stop a fallback process.
-* `Endpoint._send → requests_transport → egress.safe_fetch` in hosted
-  mode keeps the watchdog active and streams raw bounded reads. The
-  existing public adapter checks all DNS answers at connect, dials by
-  number and keeps the HTTP and TLS host. No redirect is followed.
-  A custom transport is refused hosted, including on a client made
-  before a front appeared. Desktop keeps its transport and loopback.
-* Hosted `AiPlugin._login → held_login → lent_login` uses the current
-  request vault for instance definitions and keys. An instance name
-  alone cannot identify its owner. `authorization.as_user` scopes model
-  readings and the plugin's masking list to the request and thread.
-  The same request can still call `seen` after super().models_of as
-  Ollama's cloud_ids and llama.cpp's _servable do to filter results.
-  The desktop caches stay separate.
-* `status → _reading → _table, _live, _boot_states` inspects processes
-  and pidfiles and can schedule autostart.read. `serving → _row →
-  _reading(boot=False)` skips the boot command but still reads sockets
-  and processes. LMDeploy can call stop_fallbacks before super().serving.
-  Both hooks need P. `models → _models_page → asked` can fetch on a
-  cache miss and `_gpus → gpu.kept → read` can run nvidia-smi. Both P
-  and F apply. `choose` selects an existing name for the page in memory
-  and contacts no server. It keeps its ordinary audience.
-* Add and change select the address, ask other servers' protected
-  inventories and may test the local port via conflict(ask=True).
-  Ollama can check a models folder before calling the base. Require both
-  flags and reject local choices at the base. Remove and stop can end a
-  child or remove a boot task. Share and the key changes check running
-  children and pidfiles via _runs. log_of reads host files. P applies to
-  these hooks and LOG_HOOKS still applies to log_of. These mixed forms
-  are desktop-only even when managing a remote definition. Hosted admins
-  can ask public remote instances already present in their own vault.
+Tests include `test_restart_rechecks_silent_stop`, `test_docker_never_arms_a_force_timeout`, `test_update_stop_timeout_blocks_swap_and_restart` in `test_service_containers.py` and `test_the_driver_runs_the_docker_command_on_this_machine_or_where_a_context_says` in `test_docker.py`.
 
-### Assistants
+## 4. Page services
 
-* `AssistantPlugin.settings → plan_of, model_of, allows, _int_cap,
-  KeyVar.value` validates supplied values against tables and constructs
-  AssistantSettings. `build → Settings.plugin` or the settings fallback
-  constructs an Assistant, lazy MachineLedger objects, RateLimiter and
-  HTTP client. Cursor and Copilot construct SdkRuntime and derive its
-  home with Path arithmetic. There is no editor command, executable
-  search, directory creation, send or process launch in either hook.
-  Neither needs a flag. The returned client conveys no admin proof.
-* `scan → connect(light=False)` is F. The standard path calls models
-  and optionally answer through AssistantClient, HttpClient._request
-  and egress.fetch. Claude, Codex and Grok keep this path. Cursor's
-  connect opens SdkRuntime, discovers a bridge, creates its workspace
-  and state, launches the bridge and connects the SDK. Copilot opens
-  SdkRuntime, creates its home and event loop and starts the SDK's CLI
-  via Connection.start. Both query the vendor. Add P for assistants
-  replacing connect, models or answer and check the actual client at
-  scan time, including run_scan after a deployment switch. This treats
-  custom HTTP implementations conservatively too.
+At `machines/containerhost.py:4172`, the current part uses its `stop_s` or the matching part in the hosted specification. Older metadata defaults to 30 seconds. Page stop and `release_owned` now propagate `StopFailed` for unconfirmed stops and keep the service hold. See `test_page_grace_and_hold_on_timeout`.
 
-## Changes
+## 5. Plugin claims (cx2-libs-18)
 
-* `f16ecb7` updates the AI bases, assistant scan classification, request
-  scope, Endpoint and regression tests. Existing audience, version-floor,
-  port-conflict and command tests now supply verified desktop admin proof
-  where needed. The concurrent inventory test hands proof to each worker.
-* `d1186e6` sets 1.122.0 in pyproject.toml and the package, checks the
-  release metadata, and updates CHANGELOG.md and docs/hosted.md.
-  No dependency changes.
-* `ceb099c` keeps the logbook registration path compatible with a
-  standalone run state. The logbook regression test passes without
-  changing its stand-in.
+At `nodes.py:158`, `apps/app.py:538` and `sources/plugin.py:402`, the node joins its shutdown worker before releasing claims. A late worker continues under supervision. A failure keeps claims and allows another stop request. KILL runs the plugin stop hook and uses normal node teardown. Failed or late hooks no longer cause immediate detachment. Timed delivery now uses non-daemon workers. Generic delivery also calls `app_stopping` or close on KILL when there is no signal method. `App.signal_plugin` accepts an optional within keyword. A node can stay alive indefinitely if closure cannot be confirmed.
 
-## Undo table
+See `test_node_waits_for_worker_before_detach_and_release` and `test_kill_secures_plugins_and_ends_nonholder_trees` in `test_lifecycle.py`.
 
-Running the new test module and the release assertion against untouched
-1.121.1 gave 16 expected failures and 5 passes. The unchanged cases cover
-contract stubs, the HTTP-only assistant and desktop preparation. I also
-ran three groups of in-memory reversions against the 20 new cases.
-Restoring the old transport and dropping selected consumer checks caused
-10 failures. Removing the outer fetch and SDK flags plus selected cache
-and folder checks caused 11. Reverting status, tab, filter and argument
-handling caused 5. Dropping only same-request model storage caused 1.
-Names below are test substrings in tests/test_ai_hook_guards.py unless noted.
+## 6. WSL (cx2-libs-19)
 
-| Undo | Test that catches it |
-| --- | --- |
-| Drop a required flag, weaken inheritance or gate a pure read | inherited_requirements_and_admin_proof, contract_stubs_and_present |
-| Let a hosted status, refresh or command inspect the host | hosted_direct_reads_stop_before_discovery_and_launch |
-| Omit the second check of the saved path | front_during_login_read_refuses_the_kept_folder |
-| Break desktop admin preparation, version execution or nested dispatch | desktop_admin_prepares_lines, desktop_admin_asks_loopback, test_who_asks_ai.py and test_harness.py |
-| Let a custom scan start hosted or restrict ordinary HTTP clients | settings_and_build_are_lazy, custom_steps_of_the_standard_scan |
-| Probe local servers, inventory or GPUs before refusal | hosted_refuses_local_servers_before_any_probe |
-| Use a shared login or model cache, lose the pin, deadline, Host or close | hosted_model_lookup_uses_request_vault_and_one_pinned_fetch |
-| Retain masking values across user scopes, contexts or threads | hosted_masking_is_scoped_to_one_request_and_thread |
-| Accept mixed DNS answers or use a custom transport after a front | model_endpoint_rechecks_mode, test_egress.py |
-| Require a complete plugin to register a masking value | test_logbook_review.py, the_secrets_a_service_or_a_run_is_given_are_registered |
-| Break concurrent admin conflict checks | test_modelserver.py, two_servers_asking_each_other_from_two_threads_end |
-| Revert the package version, project version or release entry | test_imports.py, the_version_and_the_thread_setting |
+At `machines/wsl.py:187,521,974`, `Wsl.terminate` now asks guest containers and systemd services to close, syncs and waits for a confirmed natural stop. It accepts a drained callback for releasing idle sessions after guest success. It never issues distribution-wide termination. A failed drain blocks stop, rename, configuration and unregister. Without systemd the guest must become idle on its own. External sessions or a restarting service can keep the distribution running and require intervention.
 
-## Per-plugin follow-ups
+See `test_guest_drain_failure_blocks_changes` in `test_wsl_installs.py` for all four operations and `test_stopping_a_held_distribution_is_asked_twice` in `test_network_196.py`.
 
-* Platform routes must authorize the actual hook around dispatch and supply
-  the request vault. Direct callers outside the hook dispatcher still own
-  their authorization. Public hosting still requires the wider D61 isolation work.
-* Continue has separate extension_install, extension_remove and editor_config
-  hooks. Verify their editor, folder and download checks in that plugin.
-* Cursor and Copilot also open their runtimes from models and answer outside
-  these hooks. Guard SDK open and evaluation routes there, including clients
-  created before the mode changed.
-* Review the model plugins' additional find, clear_found, pull and delete_model hooks,
-  llama.cpp and Ollama load, unload and details, and llama.cpp build.
-  Plugin-owned caches and direct host operations need their own checks.
-  The five plain harnesses need no per-plugin changes for the hooks here.
+## 7. Recorder (cx2-libs-20)
 
-## Checks and handoff
+At `live.py:600,610`, admission waits at the existing estimated byte budget, including the batch in flight. Shutdown refuses new admission, closes receives, joins producers, then flushes. Failed final writes mark open pulls cut. The recorder retains accepted trades in memory and retries with its store open. A permanent storage failure can keep shutdown pending indefinitely. This protects orderly shutdown and does not provide crash recovery for unflushed RAM.
 
-* `python -m pytest -q` passed with **4,593 passed, 19 skipped** in
-  239.95 seconds. The skip report includes two Python 3.14+ cases for
-  tar.zst and deferred annotations. No skips added.
-* Windows Python 3.12.14 imported this checkout's src first, with its
-  runtime packages, the app venv's site-packages and Integrator sources
-  available. The app's Python 3.15 launcher was inaccessible in the
-  sandbox and the approval request failed. Each run used a fresh
-  temporary directory.
-* 496 focused tests passed. After the logbook compatibility change the
-  20 new cases and the logbook regression passed together. The new
-  tests use no_outside, with fake runners, SDK, login, DNS and sockets.
-  No new live calls or process starts were added.
-* Offline checks with the concrete classes passed. Simulated safe_fetch
-  replies exercised all four models_of implementations, including
-  Ollama's cloud-only and llama.cpp's incomplete-model filters.
-  Cursor and Copilot settings and build succeeded with empty credentials
-  and both hosted run_scan calls refused before SDK use.
-* `git diff --check` and the planning secret scan passed.
-* The shared worktree refused Git's index.lock and the approval request
-  failed. Commits use the authorized private copy at target/T125d-private
-  on codex/T125d-libs-harness-flags. The original worktree retains the
-  same edits. target/T125d-handoff holds the format-patches from BASE
-  and a copy of this report. Nothing was pushed.
+See `test_recorder_joins_and_retries_final_write` and `test_recorder_budget_includes_pending_write`.
+
+## 8. MongoDB keeper (cx2-libs-21)
+
+At `mongo.py:253,361`, a ping alone confers no ownership. The keeper observes an existing server without adopting it. The keeper's default shutdown requires the original launch record and verifies the responding PID, executable, database directory and process start time. A missing or changed identity leaves the server running. Explicit administrative stop APIs remain available.
+
+See `test_keeper_rechecks_original_process`, `test_shutdown_checks_port_ownership` and `test_an_orphan_server_is_never_adopted` in `test_shutdown.py` for the last case.
+
+## 9. Writer exclusion (cx2-libs-22)
+
+At `proc.py:132` and `lifecycle.py:661,687`, the OS holds an exclusive lock on a persistent .guard file through stale recovery and update. The file remains after unlock. A live owner never expires by age. Lock errors and invalid ledger contents propagate. `Ledger.forget` accepts a start time to avoid deleting a replacement's row.
+
+See `test_lock_error_preserves_rows`, `test_stale_process_lock_has_one_winner`, `test_stale_cleanup_does_not_erase_reused_pid` and `test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_its_own` in `test_lifecycle.py` for the long wait.
+
+## Undo check
+
+In a disposable checkout I changed `group=False` to `group=True` on the KILL send at `lifecycle.py:537`. Both TERM escalation and explicit KILL cases of `test_mixed_group_never_forces_child` failed. The committed code passes both.
+
+## Verification
+
+The Windows run used Python 3.12.14, pytest 9.2.0 and forward-slash drive paths. The default Python installation was inaccessible, so the bundled interpreter loaded pytest from the installed development packages. CI in .github/workflows/ci.yml defines pytest only, with no linter step. Git diff --check passed. No external process, database, guest or server was required for the new tests.
+
+Focused result for lifecycle, shutdown, clean shutdowns, clean stop contract, Docker, WSL, WSL installs, service containers, imports and network 196 was 472 passed, 3 skipped, 3 deselected in 19.19s. The three deselections require SQLite and were included in the whole-suite run. The skips were two plugin availability cases and one Windows FIFO case.
+
+The whole suite ran with `PYTHONPATH=src` and `python -m pytest -q`. A temporary, uncommitted startup guard blocked SQLite, DuckDB and MongoDB opens, socket binds and connections, subprocess launches and `os.kill`. Without it several existing tests would violate the required isolation. No real engine behavior was exercised.
+
+Whole-suite summary (exit 1)
+
+    354 failed, 4019 passed, 23 skipped, 274 errors in 490.16s (0:08:10)
+
+The suite is red under the isolation rules. Examples include denied SQLite opens, blocked socket binds, checkout-layout assumptions and a watcher left active during teardown. I checked the affected modules against an export of fe651f3 with the same guard. All 354 failed test IDs and 197 of the 274 error IDs also failed or errored in the same category on that base. The other 77 errors were watcher teardown checks in the world-view modules. The three world-view modules alone produced 81 passes and one failure on each revision. Running the affected earlier modules before five world tests reproduced the watcher leak on the base. The baseline comparison covered affected modules only.
+
+No changes were made to other repositories or external runtimes. Live platform behavior and a green unrestricted suite remain unverified.
