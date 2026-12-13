@@ -93,6 +93,10 @@ class Signal(str, enum.Enum):
         return named
 
 
+class HolderForceRefused(RuntimeError):
+    """A data holder must be allowed to stop gracefully."""
+
+
 class SignalRefused(PermissionError):
     """A signal from someone it may not come from (a plugin hears one only from its own app or that app's login)."""
 
@@ -758,30 +762,56 @@ class Ledger:
                         raise TimeoutError("process ledger marker busy")
                     said = _said(lock)
                     # Main writes the same token without taking the OS lock.
-                    if _left_markers.get(lock) == (me, said) or self._holder_gone(said):
+                    if _left_markers.get(lock) == (me, said) or self._holder_gone(lock, said):
                         _unlink_if(lock, said)
                     else:
                         self._sleep(0.02)
+            published = completed = False
             try:
-                with os.fdopen(fd, "w") as marker:
-                    marker.write(mark)
-                yield
-            finally:
                 try:
-                    _unlink_if(lock, mark)
-                except OSError:
-                    _left_markers[lock] = (me, mark)
+                    marker = os.fdopen(fd, "w")
+                except BaseException:
+                    os.close(fd)
                     raise
-                _left_markers.pop(lock, None)
+                with marker:
+                    marker.write(mark)
+                    marker.flush()
+                    os.fsync(marker.fileno())
+                published = True
+                yield
+                completed = True
+            finally:
+                if not published:
+                    partial = _said(lock)
+                    if partial is not None and mark.startswith(partial):
+                        mark = partial
+                for attempt in range(5):
+                    try:
+                        _unlink_if(lock, mark)
+                    except OSError:
+                        if attempt < 4:
+                            self._sleep(0.02)
+                            continue
+                        _left_markers[lock] = (me, mark)
+                        if completed:
+                            raise
+                    else:
+                        _left_markers.pop(lock, None)
+                    break
 
-    def _holder_gone(self, said: str | None) -> bool:
+    def _holder_gone(self, lock: Path, said: str | None) -> bool:
         """An incomplete marker may belong to a writer still publishing its identity."""
-        parts = (said or "").split()
+        if said is None:
+            return False
+        parts = said.split()
         try:
             pid = int(parts[0])
             started = None if parts[1] == "None" else int(parts[1])
         except (IndexError, ValueError):
-            return False
+            try:
+                return time.time() - lock.stat().st_mtime >= LOCK_WAIT_S
+            except OSError:
+                return False
         if not self.table.alive(pid):
             return True
         return started is not None and self.table.started(pid) not in (None, started)
@@ -1069,7 +1099,7 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     end_trees), and never in a job that ends it with its owner (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE): tied or not, it
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
     allow it or the suspended retry is verified outside all jobs), and on Linux no PR_SET_PDEATHSIG.
-    A returned holder raises SignalRefused on kill() and Windows terminate().
+    A returned holder raises HolderForceRefused on kill() and Windows terminate().
     Use end_child for a checked shutdown report."""
     supplied = kwargs.get("env")
     kwargs["env"] = command_env(supplied)
@@ -1175,7 +1205,7 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
         def refuse_force():
             message = f"refusing to force data holder {pid}"
             logging.getLogger(__name__).warning(message)
-            raise SignalRefused(message)
+            raise HolderForceRefused(message)
 
         child.kill = refuse_force
         if nt:

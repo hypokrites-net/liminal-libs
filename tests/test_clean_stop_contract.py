@@ -534,7 +534,9 @@ def test_exact_abandoned_marker_reclaimed_by_next_ledger(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(life, "_unlink_if", Mock(side_effect=PermissionError("busy")))
         with pytest.raises(PermissionError):
-            life.Ledger(path, table).register_holder(os.getpid(), 5)
+            life.Ledger(path, table, clock, clock.sleep).register_holder(os.getpid(), 5)
+    assert clock() == pytest.approx(1000.08)
+    clock = life.FakeClock()
     ledger = life.Ledger(path, table, clock, clock.sleep)
     assert ledger.rows()[0].holds_data and clock() == 1000
 
@@ -685,12 +687,96 @@ def test_linux_double_failure_keeps_running_holder(monkeypatch, tmp_path, caplog
     raw.assert_not_called()
 
 
+@pytest.mark.parametrize("token", ["", "74", "74 invalid", "bad None"])
+def test_incomplete_marker_expires_by_mtime(tmp_path, monkeypatch, token):
+    marker = tmp_path / "ledger.lock"
+    marker.write_text(token)
+    os.utime(marker, (1000, 1000))
+    clock = life.FakeClock()
+    wall = Mock(side_effect=[1001.99, 1002.0])
+    monkeypatch.setattr(life.time, "time", wall)
+    ledger = life.Ledger(tmp_path / "ledger", life.FakeTable([]), clock, clock.sleep)
+    with ledger._held():
+        assert clock() == pytest.approx(1000.02)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("failure", ["write", "flush", "close", "fsync"])
+def test_failed_marker_publication_removes_prefix(tmp_path, monkeypatch, failure):
+    original = os.fdopen
+
+    class Marker:
+        def __init__(self, fd, mode):
+            self.file = original(fd, mode)
+
+        def __enter__(self):
+            return self
+
+        def write(self, mark):
+            if failure == "write":
+                raise OSError(failure)
+            self.file.write(mark[:2] if failure in ("flush", "close") else mark)
+
+        def flush(self):
+            if failure == "flush":
+                raise OSError(failure)
+            self.file.flush()
+
+        def fileno(self):
+            return self.file.fileno()
+
+        def __exit__(self, *args):
+            self.file.close()
+            if failure == "close":
+                raise OSError(failure)
+
+    monkeypatch.setattr(os, "fdopen", Marker)
+    if failure == "fsync":
+        monkeypatch.setattr(os, "fsync", Mock(side_effect=OSError(failure)))
+    with pytest.raises(OSError, match=failure):
+        with life.Ledger(tmp_path / "ledger", life.FakeTable([]))._held():
+            pytest.fail("entered before publication succeeded")
+    assert not (tmp_path / "ledger.lock").exists()
+
+
+@pytest.mark.parametrize("body_error", [False, True])
+def test_marker_cleanup_retries_preserve_body_error(tmp_path, monkeypatch, body_error):
+    clock = life.FakeClock()
+    ledger = life.Ledger(tmp_path / "ledger", life.FakeTable([]), clock, clock.sleep)
+    unlink = life._unlink_if
+    attempts = []
+
+    def busy(lock, mark):
+        attempts.append(clock())
+        if body_error or len(attempts) < 5:
+            raise PermissionError("busy")
+        unlink(lock, mark)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(life, "_unlink_if", busy)
+        if body_error:
+            with pytest.raises(ValueError, match="body"):
+                with ledger._held():
+                    raise ValueError("body")
+        else:
+            with ledger._held():
+                pass
+    assert attempts == pytest.approx([1000, 1000.02, 1000.04, 1000.06, 1000.08])
+    marker = tmp_path / "ledger.lock"
+    assert marker.exists() == body_error
+    if body_error:
+        assert life._left_markers[marker] == (os.getpid(), marker.read_text())
+        with ledger._held():
+            pass
+
+
 def test_live_main_marker_blocks_until_release(tmp_path):
     clock = life.FakeClock()
     table = life.FakeTable([life.Proc(74, 1, "app", "", 4)])
     marker = tmp_path / "ledger.lock"
     token = "74 4 888-12345678"
     marker.write_text(token)
+    os.utime(marker, (1000, 1000))
 
     def release(seconds):
         assert marker.read_text() == token
@@ -723,6 +809,11 @@ def test_confined_helper_stays_tied(monkeypatch, owner):
     assert not life.mine(owner)[0].holds_data
 
 
+def test_holder_refusal_escapes_oserror_guard():
+    assert issubclass(life.HolderForceRefused, RuntimeError)
+    assert not issubclass(life.HolderForceRefused, OSError)
+
+
 @pytest.mark.parametrize("command", [["audit", "run"], ["sync", "--extras-only"]])
 def test_integrator_writer_handle_refuses_force(monkeypatch, command, caplog):
     monkeypatch.setattr(os, "name", "nt")
@@ -737,8 +828,11 @@ def test_integrator_writer_handle_refuses_force(monkeypatch, command, caplog):
     assert life.mine()[0].holds_data
     assert life.row_holds_data(life.Row(71, 4, "integrator", 1, 1, "fetch", command=command))
     for force in (handle.kill, handle.terminate):
-        with pytest.raises(life.SignalRefused, match="data holder 71"):
-            force()
+        with pytest.raises(life.HolderForceRefused, match="data holder 71"):
+            try:
+                force()
+            except OSError:
+                pass
     kill.assert_not_called()
     terminate.assert_not_called()
     assert "refusing to force" in caplog.text
