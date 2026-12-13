@@ -1,79 +1,131 @@
-BASE=fe651f3cb4d4922014146927e7fd822659b50889
+BASE=141e229ef1bffbb44f194436405ad3c693985008
 
-# T82 clean stops in liminal-libs 1.122.0
+# T82b clean-stop review for liminal-libs 1.123.0
 
-The supplied worktree and its origin/main were already at 1a374d1. T125d there also uses 1.122.0 and REPORT.md. These commits use the requested fe651f3 base in a private copy on codex/T82-clean-stop. Reconcile both release entries, the version pin and the reports before landing on a newer base. Nothing was pushed.
+Paths below start at `src/liminal_libs/`. Tests without a filename are in `tests/test_clean_stop_contract.py`. All engine and process tests use stand-ins. No app or dependency changes. Git refused the shared index lock, so the commits and patches come from a private copy of `codex/T82b-clean-stop-fixes` at the requested base.
 
-Source references below are relative to src/liminal_libs. The new regression file is tests/test_clean_stop_contract.py unless another file is named. The behavior changes below apply to importers in the platform, integrator, charts, login apps and plugins. No dependency was added.
+## cx2-libs-19-drain-restart-always
 
-## 1. Holders and mixed process groups (cx-core-a-08, cx2-libs-17)
+`machines/wsl.py:234` queues one asynchronous systemd stop transaction including activation sockets. The fake models a Docker restart if the script merely signals the main process. See `tests/test_wsl.py::test_drain_restart_always`.
 
-At `lifecycle.py:490` and `stop.py:362`, direct PID stops of data holders are refused even with `--kill`. List mode stays read-only. Stop the owning service instead. During tree shutdown a surviving holder is reported as left after grace. The legacy force and named parameters cannot override this. TERM and KILL target individual verified processes. `OsKiller.end_job` at `lifecycle.py:373` refuses unverified jobs. A process that registers during grace is protected by the ledger lock at the final force decision. `end_trees` accepts an optional ledger for this check.
+## T82-N1
 
-Tests include `test_mixed_group_never_forces_child` and `test_holder_registering_during_grace_is_left`. See also `test_clean_shutdowns.py` (`test_a_data_holder_named_by_pid_refuses_force`, `test_with_kill_what_holds_no_data_is_forced_and_a_data_holder_never_is`) and `test_shutdown.py` (`test_the_stop_command_never_forces_an_unverified_job`).
+`nodes.py:396` schedules another TERM after a failed close while serving. Only the same failed attempt can trigger the retry. The supervisor never releases claims on a failed close. See `test_failed_close_retried_while_listening` and `tests/test_lifecycle.py::test_node_waits_for_worker_before_detach_and_release`.
 
-## 2. Registration before database work
+## T82-N2
 
-At `lifecycle.py:723,748,918,1389`, registration preserves the launcher's metadata and protects the process for its lifetime. A first database open can now fail when the process cannot be identified or the ledger cannot be updated. Driver calls go through `open_database` in `baseline.py:392`, `hostbook.py:613`, `netbook.py:94`, `splitfeeds.py:56`, `machines/composite.py:117`, `machines/infrastore.py:296`, `storage/admin.py:98`, `storage/link.py:240,1159`, `storage/history.py:205,349` and `mongo.py:83`. Plugin nodes launch as holders (`nodes.py:344`). A known MongoDB owner is protected even if the caller omits the flag. On Windows, a suspended holder is registered before resume and a failed resume is reported with its PID and left suspended. Passing a kill-on-close job for a holder raises ValueError.
+`machines/wsl.py:187` checks containers first. The systemd phase suppresses automatic SIGKILL with runtime overrides, polls up to 60 rounds and reports remaining units and states. It removes the overrides after a successful stop. A failed drain may leave them in /run until reboot. The outer guest command has a 600 second timeout. See `tests/test_wsl.py::test_drain_restart_always` and `tests/test_wsl_installs.py::test_guest_drain_failure_blocks_changes`.
 
-Tests include `test_registered_before_driver` for all three drivers and `test_holder_is_registered_before_resume_and_left_on_resume_failure` in `test_clean_shutdowns.py`.
+## tied-holder-still-in-kill-on-close-job
 
-## 3. Runtime stops (cx-platform-infra-19)
+`lifecycle.py:73` and `lifecycle.py:988` treat Charts spawns as holders before launch, including scan and derive. A supplied kill-on-close job or refused breakaway fails the launch. See `test_charts_cannot_supply_kill_on_close` and `tests/test_clean_shutdowns.py::test_a_data_holder_whose_starters_job_allows_no_breakaway_is_refused`.
 
-At `machines/containerhost.py:846,991,2997,3571`, `Runtime.stop` retains its signature. An implementation must request graceful shutdown and raise on timeout. A false return, live instance or unconfirmed post-stop state fails the operation. Failed stops block swaps, restarts and release of the hold, including during rollback. `DockerRuntime.stop` at `machines/dockerruntime.py:553` and `Docker.stop` at `docker.py:214` request TERM with an unlimited daemon wait and a bounded client wait. The daemon cannot escalate on expiry. `Docker.remove(force=True)` now stops gracefully before plain removal. Missing containers still return False from `Docker.stop`. External runtime implementations need the same contract.
+## ledger-read-fails-closed-everywhere
 
-Tests include `test_restart_rechecks_silent_stop`, `test_docker_never_arms_a_force_timeout`, `test_update_stop_timeout_blocks_swap_and_restart` in `test_service_containers.py` and `test_the_driver_runs_the_docker_command_on_this_machine_or_where_a_context_says` in `test_docker.py`.
+`lifecycle.py:740` reports unreadable discovery data. Registration failures record a separate PID veto where possible. The final force check at `lifecycle.py:540` needs a readable ledger under the writer lock. See `test_bad_ledger_allows_open_and_resume_but_vetoes_force` and `test_repaired_ledger_protects_unrecorded_holder_but_not_reused_pid`.
 
-## 4. Page services
+## stopfailed-skips-undo-of-earlier-parts
 
-At `machines/containerhost.py:4172`, the current part uses its `stop_s` or the matching part in the hosted specification. Older metadata defaults to 30 seconds. Page stop and `release_owned` now propagate `StopFailed` for unconfirmed stops and keep the service hold. See `test_page_grace_and_hold_on_timeout`.
+`machines/containerhost.py:3672` undoes earlier swaps even on StopFailed. A replacement that itself refuses to stop stays in place with its predecessor set aside and reported. Rollback with backup restoration, expose, remove and restart recover only the confirmed stops at lines 3815, 4038, 4080 and 3010. Update backups precede the swaps. See `tests/test_service_containers.py::test_second_stop_failure_restores_only_clean_parts`.
 
-## 5. Plugin claims (cx2-libs-18)
+## cx2-libs-21-over-correction
 
-At `nodes.py:158`, `apps/app.py:538` and `sources/plugin.py:402`, the node joins its shutdown worker before releasing claims. A late worker continues under supervision. A failure keeps claims and allows another stop request. KILL runs the plugin stop hook and uses normal node teardown. Failed or late hooks no longer cause immediate detachment. Timed delivery now uses non-daemon workers. Generic delivery also calls `app_stopping` or close on KILL when there is no signal method. `App.signal_plugin` accepts an optional within keyword. A node can stay alive indefinitely if closure cannot be confirmed.
+`mongo.py:252` also looks for a surviving host:mongo launch with a matching port, folder, PID and birth after its keeper is gone. The answering server must match the recorded executable, dbPath, PID and birth at shutdown. See `test_verified_orphan_and_transient_birth` and `test_shutdown_checks_port_ownership`.
 
-See `test_node_waits_for_worker_before_detach_and_release` and `test_kill_secures_plugins_and_ends_nonholder_trees` in `test_lifecycle.py`.
+## integrator-fetcher-forces-child
 
-## 6. WSL (cx2-libs-19)
+`lifecycle.py:540` vetoes force after a feed registers, including during grace. See `test_holder_registering_during_grace_is_left` and `test_repaired_ledger_protects_unrecorded_holder_but_not_reused_pid`. The direct Popen call in the integrator remains outside libs. Its removal and app regression test belong in T91.
 
-At `machines/wsl.py:187,521,974`, `Wsl.terminate` now asks guest containers and systemd services to close, syncs and waits for a confirmed natural stop. It accepts a drained callback for releasing idle sessions after guest success. It never issues distribution-wide termination. A failed drain blocks stop, rename, configuration and unregister. Without systemd the guest must become idle on its own. External sessions or a restarting service can keep the distribution running and require intervention.
+## external-runtimes-still-force
 
-See `test_guest_drain_failure_blocks_changes` in `test_wsl_installs.py` for all four operations and `test_stopping_a_held_distribution_is_asked_twice` in `test_network_196.py`.
+`machines/containerhost.py:994` refuses undeclared runtimes before calling stop. Docker opts in at `machines/dockerruntime.py:155`. See `test_external_runtime_requires_clean_stop` and `test_restart_rechecks_silent_stop`. The declaration is a trust boundary for engine implementers.
 
-## 7. Recorder (cx2-libs-20)
+## T82-N3
 
-At `live.py:600,610`, admission waits at the existing estimated byte budget, including the batch in flight. Shutdown refuses new admission, closes receives, joins producers, then flushes. Failed final writes mark open pulls cut. The recorder retains accepted trades in memory and retries with its store open. A permanent storage failure can keep shutdown pending indefinitely. This protects orderly shutdown and does not provide crash recovery for unflushed RAM.
+`machines/wsl.py:562` releases matching idle keepers when no callback is supplied. A caller with its own session inventory can supply drained. An unknown state or unrelated active session still prevents unregister, rename and other unsafe changes. Close attached shells and apps before retrying. See `tests/test_wsl.py::test_direct_drain_closes_idle_session_only`.
 
-See `test_recorder_joins_and_retries_final_write` and `test_recorder_budget_includes_pending_write`.
+## T82-N4
 
-## 8. MongoDB keeper (cx2-libs-21)
+`lifecycle.py:197` allows ordinary timed delivery workers to exit with the interpreter. Workers for known file holders and the node's supervised close remain non-daemon to protect pending writes. See `test_timed_delivery_workers_do_not_pin_exit`.
 
-At `mongo.py:253,361`, a ping alone confers no ownership. The keeper observes an existing server without adopting it. The keeper's default shutdown requires the original launch record and verifies the responding PID, executable, database directory and process start time. A missing or changed identity leaves the server running. Explicit administrative stop APIs remain available.
+## T82-N5
 
-See `test_keeper_rechecks_original_process`, `test_shutdown_checks_port_ownership` and `test_an_orphan_server_is_never_adopted` in `test_shutdown.py` for the last case.
+`stop.py:167` excludes standalone database registration as grounds for targeting an arbitrary process. A Liminal command remains independently identifiable. See `test_database_registration_does_not_make_foreign_process_a_target` and `test_unknown_birth_allows_open_and_vetoes_force`.
 
-## 9. Writer exclusion (cx2-libs-22)
+## T82-N6
 
-At `proc.py:132` and `lifecycle.py:661,687`, the OS holds an exclusive lock on a persistent .guard file through stale recovery and update. The file remains after unlock. A live owner never expires by age. Lock errors and invalid ledger contents propagate. `Ledger.forget` accepts a start time to avoid deleting a replacement's row.
+`lifecycle.py:658` validates rows and syncs replacement data before publication. Empty files and invalid records stay intact for diagnosis. See `test_bad_ledger_allows_open_and_resume_but_vetoes_force`.
 
-See `test_lock_error_preserves_rows`, `test_stale_process_lock_has_one_winner`, `test_stale_cleanup_does_not_erase_reused_pid` and `test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_its_own` in `test_lifecycle.py` for the long wait.
+## T82-N7
+
+`lifecycle.py:692` and `proc.py:132` bound legacy marker and OS guard contention without stealing live locks. See `test_live_marker_times_out_without_stealing` and `test_unreadable_force_guard_reports_left`.
+
+## T82-N8
+
+`lifecycle.py:988` resumes after a reported registration failure. A suspended child that cannot be identified, tied due to an exception or resumed is discarded before any application code runs. See `test_unstarted_holder_cleanup` and `tests/test_clean_shutdowns.py::test_holder_is_registered_before_resume_and_discarded_on_resume_failure`.
+
+## T82-N9
+
+`live.py:611` shares a 30 second join budget across producers and reports late ones. After three failed writes, `live.py:656` syncs a pending-trades JSON file beside the store and raises with its location. Recovery is manual. If both destinations fail, the recorder keeps the only copy in memory and retries. See `test_late_producer_reported`, `test_failed_final_flush_keeps_recovery_copy` and `test_recorder_retains_only_copy_if_recovery_disk_full`.
+
+## T82-N10
+
+`mongo.py:252` and `mongo.py:385` retry missing birth information and refuse a changed identity. See `test_verified_orphan_and_transient_birth` and `test_keeper_rechecks_original_process`.
+
+## T82-N11
+
+`machines/containerhost.py:4246` runs parent cleanup even when page shutdown raises. The service hold survives a failed stop. See `test_parent_still_stops_after_page_failure` and `tests/test_service_containers.py::test_second_stop_failure_restores_only_clean_parts`.
+
+## T82-C1
+
+`live.py:601` retains admission backpressure including in-flight writes. See `test_recorder_budget_includes_pending_write`. The old Charts assertion for discarded trades must change.
+
+## node-serve-unbounded-wait
+
+`nodes.py:407` retries failed closes after the listener returns and reports pending work every five seconds. An active close is never duplicated. Permanent refusal or a hung holder can still keep claims and the node alive. See `test_secure_retries_failed_close_after_listener_returns`.
+
+## holder-registration-over-broad
+
+`lifecycle.py:1456` excludes in-memory SQLite and DuckDB stores. MongoDB clients at `mongo.py:82`, `mongo.py:98` and `mongo.py:394` own no server files. See `test_registered_before_driver` and `test_memory_uri_is_not_a_holder`.
+
+## report-stale
+
+`REPORT.md:1` identifies the T82 base. This report describes the release in `CHANGELOG.md:3`. The T125d report remains available via `git show 1a374d1:REPORT.md`. Checked by `test_report_metadata` in the handoff validation and `tests/test_imports.py::test_the_version_and_the_thread_setting`.
+
+## T82-C2
+
+`proc.py:161` returns False on lock errors. The stable guard file remains so competing writers lock the same inode. See `test_guard_unavailable_returns_false` and `test_stale_process_lock_has_one_winner`.
+
+## T82-C3
+
+`docker.py:26` checks client and engine versions. Older or unidentified versions use a TERM-only signal and a bounded wait. Both adapters still check state. See `test_legacy_docker_uses_only_term` and `test_docker_never_arms_a_force_timeout`.
+
+## Caller changes
+
+- Charts should explicitly pass holds_data=True for store writers. Update `test_a_backlog_kept_while_writes_fail_is_bounded_and_not_claimed` to exercise admission and retry without dropped trades or a coverage advance.
+- Integrator T91 must remove the unconditional child.kill() in `fetcher.py:831`, declare feed writers before launch, respect the tree result and report survivors. A direct OS kill bypasses library checks.
+- LXD must remove its force fallback. Kubernetes must avoid deletion with a grace period that eventually sends SIGKILL. External runtimes must implement graceful-only stop, report timeout, expose verifiable state and then declare graceful_stop=True. Until then the host refuses their stops.
+- WSL callers with private keepers should supply drained or use the distribution drain helper. Hosts must handle refused Windows job breakaway and Docker removal failures.
+- Repair an unreadable ledger only after checking active holders. If the processes directory itself cannot be written, even the fallback marker can fail. Both errors are logged. Do not assume registration survived a permissions outage.
 
 ## Undo check
 
-In a disposable checkout I changed `group=False` to `group=True` on the KILL send at `lifecycle.py:537`. Both TERM escalation and explicit KILL cases of `test_mixed_group_never_forces_child` failed. The committed code passes both.
+At `machines/wsl.py:234` substitute `systemctl kill --kill-whom=main --signal=TERM "$@"` for the stop job. In the private copy `tests/test_wsl.py::test_drain_restart_always` then failed with `docker.service left (activating)` and passed again after restoration.
 
 ## Verification
 
-The Windows run used Python 3.12.14, pytest 9.2.0 and forward-slash drive paths. The default Python installation was inaccessible, so the bundled interpreter loaded pytest from the installed development packages. CI in .github/workflows/ci.yml defines pytest only, with no linter step. Git diff --check passed. No external process, database, guest or server was required for the new tests.
+With PYTHONPATH=src, the bundled Python 3.12 interpreter used existing development packages and forward-slash Windows paths. An uncommitted startup guard denied SQLite, DuckDB, MongoDB, network binds and connections, subprocess starts and os.kill. Existing tests that require these operations can fail. No live services were exercised.
 
-Focused result for lifecycle, shutdown, clean shutdowns, clean stop contract, Docker, WSL, WSL installs, service containers, imports and network 196 was 472 passed, 3 skipped, 3 deselected in 19.19s. The three deselections require SQLite and were included in the whole-suite run. The skips were two plugin availability cases and one Windows FIFO case.
+The focused run covered the clean-stop contract, clean shutdowns, lifecycle, shutdown, service containers, Docker, WSL, WSL installs, imports and two WSL ownership tests in network_196. It finished with 524 passed, 1 skipped in 23.86s. Including the entire network_196 module in an earlier focused run also exposed three failures requiring SQLite.
 
-The whole suite ran with `PYTHONPATH=src` and `python -m pytest -q`. A temporary, uncommitted startup guard blocked SQLite, DuckDB and MongoDB opens, socket binds and connections, subprocess launches and `os.kill`. Without it several existing tests would violate the required isolation. No real engine behavior was exercised.
+The reviewed raw launch count in `tests/test_child_env.py:140` fell from five to three when the no-breakaway fallback was removed. All six child environment tests passed in 4.01s. The report metadata check validated all 24 finding headings, line references and named tests. Git diff --check passed.
 
-Whole-suite summary (exit 1)
+Full `python -m pytest -q` summary under isolation (failed)
 
-    354 failed, 4019 passed, 23 skipped, 274 errors in 490.16s (0:08:10)
+    355 failed, 4113 passed, 20 skipped, 1 warning, 274 errors in 483.00s (0:08:02)
 
-The suite is red under the isolation rules. Examples include denied SQLite opens, blocked socket binds, checkout-layout assumptions and a watcher left active during teardown. I checked the affected modules against an export of fe651f3 with the same guard. All 354 failed test IDs and 197 of the 274 error IDs also failed or errored in the same category on that base. The other 77 errors were watcher teardown checks in the world-view modules. The three world-view modules alone produced 81 passes and one failure on each revision. Running the affected earlier modules before five world tests reproduced the watcher leak on the base. The baseline comparison covered affected modules only.
+The warning came from the traffic-watcher thread. The same isolation guard on an export of 141e229 with `python -m pytest -q --tb=no` gave
 
-No changes were made to other repositories or external runtimes. Live platform behavior and a green unrestricted suite remain unverified.
+    354 failed, 4039 passed, 23 skipped, 274 errors in 463.41s (0:07:43)
+
+All 628 base failure and error IDs recurred in the same categories. The sole additional failure was `tests/test_store_instances.py::test_the_real_postgres_plugin_opens_for_a_pick`. The base export skips that case without the adjacent plugin. Here the guard denies the stand-in's SQLite memory database at `tests/test_store_instances.py:34` before the plugin opens anything. Separate runs reproduced the skip and the refusal. The guard and raw logs are excluded from the patches. An unrestricted green suite and behavior on real engines remain unverified.
