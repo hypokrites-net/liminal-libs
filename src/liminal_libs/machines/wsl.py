@@ -184,74 +184,111 @@ NO_SYSTEMD = "LIMINAL-NO-SYSTEMD"
 
 # No systemctl stop timeout (it can escalate), no distribution-wide termination.
 # A guest without systemd must become idle on its own.
-DRAIN_SCRIPT = r"""set -eu
+DRAIN_SCRIPT = r"""set -efu
 if [ -S /var/run/docker.sock ]; then
-    engine() { docker --host unix:///var/run/docker.sock "$@"; }
-    ids=$(engine ps -q)
-    versions=$(engine version --format '{{.Client.Version}} {{.Server.Version}}')
-    modern=$(printf '%s' "$versions" | awk 'NF == 2 && int($1) >= 23 && int($2) >= 23 {print "yes"}')
+    ids=$(docker --host unix:///var/run/docker.sock ps -q)
+    client=$(docker --host unix:///var/run/docker.sock version --format '{{.Client.Version}}')
+    server=$(docker --host unix:///var/run/docker.sock version --format '{{.Server.Version}}')
     for id in $ids; do
-        if [ "$modern" = yes ]; then
-            timeout 60 docker --host unix:///var/run/docker.sock stop --signal TERM -t -1 "$id" >/dev/null ||
-                { echo "container left: $id" >&2; exit 1; }
+        if [ "${client%%.*}" -ge 23 ] && [ "${server%%.*}" -ge 23 ]; then
+            timeout 60 docker --host unix:///var/run/docker.sock stop --signal TERM -t -1 "$id" >/dev/null
         else
-            engine kill --signal TERM "$id" >/dev/null
+            if ! docker --host unix:///var/run/docker.sock kill --signal TERM "$id" >/dev/null; then
+                state=$(docker --host unix:///var/run/docker.sock inspect --format '{{.State.Status}}' "$id")
+                if [ "$state" != exited ] && [ "$state" != dead ] && [ "$state" != created ]; then
+                    exit 1
+                fi
+            fi
         fi
     done
     for attempt in $(seq 60); do
-        remaining=$(engine ps -q)
-        [ -n "$remaining" ] || break
+        remaining=$(docker --host unix:///var/run/docker.sock ps -q)
+        if [ -z "$remaining" ]; then
+            break
+        fi
         sleep 1
     done
-    remaining=$(engine ps -q)
-    [ -z "$remaining" ] || { echo "containers still running: $remaining" >&2; exit 1; }
+    if [ -n "$remaining" ]; then
+        echo "containers still running: $remaining" >&2
+        exit 1
+    fi
 fi
 if [ "$(cat /proc/1/comm)" = systemd ]; then
     units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
-    set --
-    sockets=
+    targets=
     for u in $(printf '%s\n' "$units" | awk 'NF {print $1}'); do
         case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
-        set -- "$@" "$u"
+        targets="$targets $u"
         triggers=$(systemctl show -p TriggeredBy --value "$u")
         for trigger in $triggers; do
-            case "$trigger" in *.socket) sockets="$sockets $trigger";; esac
+            case "$trigger" in *.socket) targets="$targets $trigger";; esac
         done
     done
-    if [ "$#" -gt 0 ]; then
-        # Keep systemd from escalating after our client stops waiting.
+    if [ -n "$targets" ]; then
         override=zz-liminal-drain-$$.conf
-        for u do
+        trap 'echo "no-force overrides may be retained in /run until reboot: $override" >&2' EXIT
+        for u in $targets; do
+            section=Service
+            case "$u" in *.socket) section=Socket;; esac
             dir="/run/systemd/system/$u.d"
             mkdir -p "$dir"
-            printf '[Service]\nSendSIGKILL=no\nTimeoutStopSec=infinity\n' > "$dir/$override"
+            printf '[%s]\nSendSIGKILL=no\nKillSignal=SIGTERM\n' "$section" > "$dir/$override"
+            if [ "$section" = Service ]; then
+                printf 'TimeoutStopSec=infinity\n' >> "$dir/$override"
+            fi
         done
         systemctl daemon-reload
-        for u do
-            [ "$(systemctl show -p SendSIGKILL --value "$u")" = no ] || { echo "$u left: unsafe stop" >&2; exit 1; }
+        for u in $targets; do
+            pre=$(systemctl show -p ExecStopPre --value "$u")
+            stop=$(systemctl show -p ExecStop --value "$u")
+            post=$(systemctl show -p ExecStopPost --value "$u")
+            mode=$(systemctl show -p KillMode --value "$u")
+            signal=$(systemctl show -p KillSignal --value "$u")
+            force=$(systemctl show -p SendSIGKILL --value "$u")
+            if [ -n "$pre$stop$post" ] || [ "$force" != no ] || [ "$signal" != 15 ]; then
+                echo "$u left: unsafe stop" >&2
+                exit 1
+            fi
+            if [ "$mode" != control-group ] && [ "$mode" != process ]; then
+                echo "$u left: unsafe stop (KillMode=$mode)" >&2
+                exit 1
+            fi
         done
-        # Include activation sockets in the same transaction as their services.
-        systemctl stop --no-block "$@" $sockets
+        systemctl stop --no-block $targets
         for attempt in $(seq 60); do
             left=
-            for u do
+            for u in $targets; do
                 state=$(systemctl show -p ActiveState --value "$u")
-                case "$state" in inactive) ;; *) left="$left $u ($state)";; esac
+                job=$(systemctl show -p Job --value "$u")
+                if [ -n "$job" ]; then
+                    left="$left $u (job $job)"
+                else
+                    if [ "$state" != inactive ] && [ "$state" != failed ]; then
+                        left="$left $u ($state)"
+                    fi
+                fi
             done
-            [ -n "$left" ] || break
+            if [ -z "$left" ]; then
+                break
+            fi
             sleep 1
         done
-        [ -z "$left" ] || { echo "services left:$left (no-force overrides retained in /run until reboot)" >&2; exit 1; }
-        for u do rm -f "/run/systemd/system/$u.d/$override"; done
+        if [ -n "$left" ]; then
+            echo "services left:$left" >&2
+            exit 1
+        fi
+        for u in $targets; do
+            rm -f "/run/systemd/system/$u.d/$override"
+        done
         systemctl daemon-reload
+        trap - EXIT
     fi
     units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
     for u in $(printf '%s\n' "$units" | awk 'NF {print $1}'); do
         case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
         echo "$u still running" >&2
-        failed=yes
+        exit 1
     done
-    [ -z "${failed:-}" ] || exit 1
 fi
 sync
 echo drained
@@ -336,6 +373,7 @@ class Wsl:
 
     def __init__(self, runner=None, log=None, registry=None, spawn=None, rename=None, left=None):
         self._runner = runner
+        self._sessions = []
         self._spawn = spawn  # (args) -> a process: a stand-in for keep_running's; else subprocess, windowless
         self._left = left  # () -> [(distribution, session)]: a stand-in for left_sessions' (1.112.3)
         self._rename = rename  # (key, name) -> None: a stand-in for rename_registered
@@ -527,9 +565,14 @@ class Wsl:
         require_desktop()
         args = ["wsl", "-d", name, "--exec", *KEEP_RUNNING]
         if self._spawn is not None:
-            return self._spawn(args)
-        return subprocess.Popen([_which("wsl") or "wsl", *args[1:]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, env=command_env(), **_no_window())
+            session = self._spawn(args)
+        else:
+            session = subprocess.Popen([_which("wsl") or "wsl", *args[1:]], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env=command_env(), **_no_window())
+        self._sessions = [(n, s) for n, s in self._sessions if s.poll() is None]
+        self._sessions.append((name, session))
+        return session
 
     def left_sessions(self) -> list[tuple[str, object]]:
         """1.112.3 (Monday list item 11): the sessions an earlier app of this machine left holding a distribution up,
@@ -554,9 +597,22 @@ class Wsl:
         except OSError as e:
             raise WslError(f"WSL's record of it could not be changed: {e}") from None
 
-    def unregister(self, name: str) -> str:
+    def unregister(self, name: str, *, drain=None) -> str:
         """A distribution unregistered: its disk and everything in it deleted for good (one that runs is stopped first)."""
-        self.terminate(name)
+        try:
+            (drain or self.terminate)(name)
+        except WslError as exc:
+            # A broken guest can exit while its drain command fails.
+            current = self.distribution(name)
+            if not current or _running(current):
+                raise WslError(f"{exc}. Once {name} stops naturally, retry uninstall") from exc
+            if current.state != "Stopped":
+                # Localized or transitional verbose states need independent
+                # confirmation from WSL's running-only inventory.
+                listed = self.own("--list", "--quiet", timeout=30).casefold().splitlines()
+                active = self.own("--list", "--running", "--quiet", timeout=30).casefold().splitlines()
+                if name.casefold() not in listed or name.casefold() in active or not set(active) <= set(listed):
+                    raise WslError(f"{exc}. Cannot confirm {name} is idle, retry uninstall") from exc
         return self.own("--unregister", name, timeout=600)
 
     def terminate(self, name: str, *, drained=None) -> str:
@@ -573,7 +629,7 @@ class Wsl:
             if drained is not None:
                 drained()
             else:
-                for distro, session in self.left_sessions():
+                for distro, session in [*self._sessions, *self.left_sessions()]:
                     if distro.casefold() == name.casefold() and session.poll() is None:
                         session.terminate()
         deadline = time.monotonic() + 60
@@ -926,8 +982,7 @@ class WslDistribution(MachinePlugin):
         if ours and goes and accept_risk is not True:
             raise UninstallRefused(f"{target.name} holds Liminal's services: unregistering it deletes them, their data "
                                    f"and what reaches them, for good: {goes}")
-        self._drain(target.name)
-        self.wsl.unregister(target.name)
+        self.wsl.unregister(target.name, drain=self._drain)
         self._tasks["paused"].pop(target.name.lower(), None)
         self._tasks["kept"].pop(target.name.lower(), None)
         self._tasks["left"].pop(target.name.lower(), None)  # ended with it

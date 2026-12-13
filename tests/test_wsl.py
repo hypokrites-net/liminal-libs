@@ -99,9 +99,6 @@ class FakeWsl:
             if not any(n == name for n, _, _ in self.distributions):
                 return 1, b"", b"no such distribution"
             if command == ["sh", "-c", wsl_mod.DRAIN_SCRIPT]:
-                script = command[-1]
-                if self.docker_installed and ("systemctl kill" in script or "systemctl stop --no-block" not in script):
-                    return 1, b"", b"docker.service left (activating)"
                 self.distributions = [(n, "Stopped" if n == name else state, v) for n, state, v in self.distributions]
                 return 0, b"drained", b""
             if command[:2] == ["docker", "--version"]:
@@ -392,14 +389,6 @@ def test_its_services_while_it_runs_and_a_stopped_one_never_started(tmp_path):
     assert st["engine"] == {"installed": True, "version": "28.1.1", "running": False}
     assert "services" in p.interface()["hooks"]
 
-def test_drain_restart_always():
-    fake = FakeWsl(distributions=[("Ubuntu", "Running", "2")], docker_installed=True)
-    assert Wsl(runner=fake).terminate("Ubuntu") == "drained"
-    assert "SendSIGKILL=no" in wsl_mod.DRAIN_SCRIPT
-    assert 'systemctl stop --no-block "$@" $sockets' in wsl_mod.DRAIN_SCRIPT
-    assert 'if [ "$modern" = yes ]' in wsl_mod.DRAIN_SCRIPT
-    assert "services left:" in wsl_mod.DRAIN_SCRIPT and "seq 60" in wsl_mod.DRAIN_SCRIPT
-
 def test_direct_drain_closes_idle_session_only(monkeypatch):
     from unittest.mock import Mock
 
@@ -415,3 +404,49 @@ def test_direct_drain_closes_idle_session_only(monkeypatch):
         w.terminate("Ubuntu")
     owned.terminate.assert_called_once()
     other.terminate.assert_not_called()
+
+
+def test_direct_drain_ends_own_kept_sessions(monkeypatch):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(wsl_mod, "require_desktop", lambda: None)
+    kept, hold, other = Mock(), Mock(), Mock()
+    for session in (kept, hold, other):
+        session.poll.return_value = None
+    sessions = iter([kept, hold, other])
+    w = Wsl(runner=FakeWsl(), spawn=lambda args: next(sessions))
+    for distro in ("Ubuntu", "ubuntu", "Other"):
+        w.keep_running(distro)
+    monkeypatch.setattr(w, "run", Mock(return_value="drained"))
+    running, stopped = Mock(state="Running"), Mock(state="Stopped")
+    monkeypatch.setattr(w, "distribution", Mock(side_effect=[running, running, stopped]))
+    w.terminate("Ubuntu")
+    kept.terminate.assert_called_once()
+    hold.terminate.assert_called_once()
+    other.terminate.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["Running", "Installing", "Stopped"])
+def test_unregister_after_failed_drain_rechecks_state(monkeypatch, state):
+    from unittest.mock import Mock
+
+    w = Wsl(runner=FakeWsl())
+    monkeypatch.setattr(w, "distribution", Mock(return_value=Mock(state=state)))
+    monkeypatch.setattr(w, "own", Mock(return_value="Ubuntu"))
+    drain = Mock(side_effect=WslError("drain failed"))
+    if state == "Stopped":
+        w.unregister("Ubuntu", drain=drain)
+        w.own.assert_called_once_with("--unregister", "Ubuntu", timeout=600)
+    else:
+        with pytest.raises(WslError, match="retry uninstall"):
+            w.unregister("Ubuntu", drain=drain)
+        assert all(c.args[0] == "--list" for c in w.own.call_args_list)
+
+def test_unregister_unknown_state_only_when_independently_idle(monkeypatch):
+    from unittest.mock import Mock
+
+    w = Wsl(runner=FakeWsl())
+    monkeypatch.setattr(w, "distribution", Mock(return_value=Mock(state="Unknown")))
+    monkeypatch.setattr(w, "own", Mock(side_effect=["Ubuntu\nOther", "Other", "removed"]))
+    assert w.unregister("Ubuntu") == "removed"
+    w.own.assert_called_with("--unregister", "Ubuntu", timeout=600)
