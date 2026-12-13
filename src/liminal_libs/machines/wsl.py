@@ -232,11 +232,9 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
             signal=$(systemctl show -p KillSignal --value "$u")
             unsafe=no
             case "$signal" in 9|KILL|SIGKILL|"") unsafe=yes;; esac
-            if printf '%s\n' "$pre $stop $post" | grep -Ei '(^|[ /;=])(-KILL|-?SIGKILL|--signal[= ](KILL|9)|-s (KILL|9)|--retry[= ][^ ]*/(KILL|9)|-9|(stop|shutdown) --force|(podman|docker) rm (-f|--force))([ /;}]|$)' >/dev/null; then
-                unsafe=yes
-            fi
-            if [ "$unsafe" = yes ]; then
-                echo "$u left: unsafe stop" >&2
+            mode=$(systemctl show -p KillMode --value "$u")
+            if [ -n "$pre$stop$post" ] || [ "$mode" != control-group ] || [ "$unsafe" = yes ]; then
+                echo "$u left: unsafe stop. You can stop it inside the guest first." >&2
                 exit 1
             fi
         }
@@ -291,6 +289,17 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
                 else
                     if [ "$state" != inactive ] && [ "$state" != failed ]; then
                         left="$left $u ($state)"
+                    else
+                        group=$(systemctl show -p ControlGroup --value "$u")
+                        if [ -n "$group" ]; then
+                            if ! members=$(cat "/sys/fs/cgroup$group/cgroup.procs"); then
+                                left="$left $u (cannot read cgroup)"
+                            else
+                                if [ -n "$members" ]; then
+                                    left="$left $u (cgroup populated)"
+                                fi
+                            fi
+                        fi
                     fi
                 fi
             done

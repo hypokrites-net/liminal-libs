@@ -24,7 +24,11 @@ class Guest:
         self.container = "db"
         self.docker = []
         self.jobs = set()
+        self.unit_props = {}
         self.props = {"KillMode": "control-group", "KillSignal": "15"}
+        self.cgroups = {"docker.service": "/system.slice/docker.service"}
+        self.procs = {"/sys/fs/cgroup/system.slice/docker.service/cgroup.procs": "42\n43"}
+        self.survivors = ""
         self.files = {}
         self.writes = []
         self.functions = {}
@@ -51,6 +55,8 @@ class Guest:
             _, prop, _, unit = args
             if prop == "Job" and self.partial_stop and unit in self.jobs:
                 return "42"
+            if prop == "ControlGroup":
+                return self.cgroups.get(unit, "")
             if prop == "TriggeredBy":
                 return "docker.socket"
             if prop == "ActiveState":
@@ -60,8 +66,12 @@ class Guest:
                     self.state = next(self.states, self.state)
                     if "docker.socket" not in self.jobs:
                         self.state = "activating"
+                    if self.state in ("inactive", "failed") and unit in self.cgroups:
+                        path = f"/sys/fs/cgroup{self.cgroups[unit]}/cgroup.procs"
+                        self.procs[path] = self.survivors
                 return self.state
             value = self.props.get(prop, "yes" if prop == "SendSIGKILL" else "")
+            value = self.unit_props.get(unit, {}).get(prop, value)
             for path, content in sorted(self.loaded.items()):
                 if f"/{unit}.d/" in path:
                     for line in content.splitlines():
@@ -107,7 +117,11 @@ class Guest:
         elif cmd == "seq":
             return " ".join(map(str, range(1, int(args[0]) + 1)))
         elif cmd == "cat":
-            return "systemd"
+            if args == ["/proc/1/comm"]:
+                return "systemd"
+            if args[0] not in self.procs:
+                raise Failed
+            return self.procs[args[0]]
         elif cmd == "printf":
             if "|" in args:
                 return " ".join(row.split()[0] for row in args[1].splitlines() if row.strip())
@@ -135,16 +149,17 @@ class Guest:
         return re.sub(r"\$\(([^()]*)\)", lambda m: self.command(m[1]), text)
 
     def condition(self, expr):
-        if " | grep " in expr:
-            args = shlex.split(self.expand(expr))
-            return bool(re.search(args[args.index("-Ei") + 1], args[2], re.I))
         if " || " in expr:
             return any(self.condition(e) for e in expr.split(" || "))
         if " && " in expr:
             return all(self.condition(e) for e in expr.split(" && "))
         if expr.startswith("! "):
             try:
-                self.command(self.expand(expr[2:]))
+                if re.match(r"\w+=", expr[2:]):
+                    key, value = expr[2:].split("=", 1)
+                    self.env[key] = self.expand(value)
+                else:
+                    self.command(self.expand(expr[2:]))
             except Failed:
                 return True
             return False
@@ -218,17 +233,32 @@ class Guest:
                         raise
 
     def run(self):
+        success = True
         try:
             self.execute([s.strip() for s in DRAIN_SCRIPT.splitlines() if s.strip()])
-            return True
         except Failed:
-            return False
+            success = False
         finally:
             if self.trap and self.trap != "-":
                 try:
                     self.execute([self.trap])
                 except Failed:
-                    return False
+                    success = False
+        return success
+
+
+def test_failed_exit_trap_does_not_hide_script_error(monkeypatch):
+    guest = Guest()
+    guest.trap = "exit 1"
+
+    def execute(lines):
+        if lines == [guest.trap]:
+            raise Failed
+        raise AssertionError("script error")
+
+    monkeypatch.setattr(guest, "execute", execute)
+    with pytest.raises(AssertionError, match="script error"):
+        guest.run()
 
 
 @pytest.mark.parametrize("final", ["inactive", "failed"])
@@ -258,10 +288,40 @@ def test_unsafe_stop(prop, value):
     assert "unsafe stop" in guest.output[0] and not guest.writes
 
 
-def test_graceful_hooks_and_custom_signal_survive_reload():
+@pytest.mark.parametrize("prop", ["ExecStopPre", "ExecStop", "ExecStopPost"])
+def test_any_stop_hook_refused_before_drop_ins(prop):
     guest = Guest()
-    guest.props.update(KillSignal="2", ExecStop="apachectl graceful-stop", ExecStopPost="rm -f /run/example.pid",
-                       KillMode="mixed", SendSIGKILL="yes")
+    guest.unit_props["docker.socket"] = {prop: "rm -f /run/example.pid"}
+    assert not guest.run() and not guest.jobs and not guest.writes
+    assert "docker.socket" in guest.output[0] and "stop it inside the guest first" in guest.output[0]
+
+
+@pytest.mark.parametrize("mode", ["process", "mixed", "none", ""])
+def test_only_control_group_before_drop_ins(mode):
+    guest = Guest()
+    guest.props["KillMode"] = mode
+    assert not guest.run() and not guest.jobs and not guest.writes
+    assert "docker.service left" in guest.output[0]
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_terminal_unit_with_survivors_is_left(state):
+    guest = Guest((state,))
+    guest.survivors = "43"
+    assert not guest.run() and "drained" not in guest.output
+    assert "left" in guest.output[0] and "docker.service" in guest.output[0]
+
+
+def test_unreadable_cgroup_is_left():
+    guest = Guest(("inactive",))
+    guest.cgroups["docker.socket"] = "/system.slice/docker.socket"
+    assert not guest.run() and "drained" not in guest.output
+    assert "docker.socket (cannot read cgroup)" in guest.output[0]
+
+
+def test_custom_signal_survives_reload():
+    guest = Guest()
+    guest.props.update(KillSignal="2", SendSIGKILL="yes")
     assert guest.run() and guest.at_stop["docker.service"] == "2"
 
 
