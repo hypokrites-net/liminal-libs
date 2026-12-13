@@ -25,6 +25,14 @@ T82c closes the follow-up review of 1.123.0.
 - Confirm legacy Docker exits and leave dependents down when a stop is uncertain.
 - Keep independent MongoDB launch evidence, serialize orphan adoption and replay pending recorder trades on startup.
 
+T82d follows up on the clean-stop contract.
+
+- Keep running Linux holders under owner control after registration and marker failures. Reclaim abandoned current-format ledger markers under the OS lock.
+- Tie ordinary Windows helpers to their owner and keep writers untied. Guard holder handles against force and release private job handles.
+- Name late close workers at exit and wait for writers without a time limit. Nonholders can detach nonwriting closes.
+- Preserve systemd stop signals, check for escalation before writing overrides, and clean up when no job was submitted. Clear holds after unregister.
+- Quarantine unreadable pending trades, defer busy writes and rebuild only affected minutes during replay.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.
