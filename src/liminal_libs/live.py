@@ -692,7 +692,12 @@ class Recorder:
                 if t0 < end:
                     store.add_coverage(source, ticker, "trades", t0, end)
         for (source, ticker), trades in batch.items():
-            stream = streams[source]
+            stream = streams.get(source)
+            if stream is None:
+                # An earlier session may have had a different set of feeds.
+                # The raw ticks are safe. Do not invent derivation metadata.
+                self.log(f"live: recovered {source} trades, feed disabled so bars were not rebuilt")
+                continue
             lo_ns = min([t["sip_timestamp"] for t in trades] + withdrawn.get((source, ticker), []))
             gone = sum(1 for t in trades if t.get("withdrawn"))
             lo = lo_ns // 1_000_000 // 60_000 * 60_000  # the minute it starts in

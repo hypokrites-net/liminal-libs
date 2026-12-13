@@ -298,12 +298,21 @@ def test_with_the_switch_off_nothing_is_cached_and_everything_is_written_as_befo
     gdb.close()
 
 
-def test_pending_replay_restores_ticks_without_claiming_the_gap(store, tmp_path):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_pending_replay_restores_ticks_without_claiming_the_gap(store, tmp_path, monkeypatch, enabled):
+    from contextlib import nullcontext
+    from liminal_libs import storage
+
+    monkeypatch.setattr(storage, "Store", lambda *args, **kwargs: nullcontext(store))
     rec = _recorder(tmp_path, [])
     rec._buffer["coinbase", "BTCUSD"] = [_trade(1)]
     copy = rec._save_pending()
     new = _recorder(tmp_path, [])
-    new._recover_pending(store)
+    if not enabled:
+        new.streams = []
+    new.stop.set()
+    monkeypatch.setattr(new, "_start_stream", lambda stream: None)
+    new.run()
     assert not copy.exists()
     assert [row[7] for row in _stored_trades(store)] == ["t1"]
     assert not new._since
