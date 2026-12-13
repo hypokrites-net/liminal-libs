@@ -32,7 +32,7 @@ def test_mixed_group_never_forces_child(signal):
 
 
 @pytest.mark.parametrize("driver", ["sqlite", "duckdb", "mongo"])
-def test_registered_before_driver(monkeypatch, driver):
+def test_registered_before_driver(monkeypatch, tmp_path, driver):
     import duckdb
     import pymongo
 
@@ -53,7 +53,22 @@ def test_registered_before_driver(monkeypatch, driver):
     with life.standins(ledger=ledger):
         {"sqlite": lambda: link.connect(":memory:"), "duckdb": history.Reader(None)._connect,
          "mongo": mongo.client}[driver]()
-    assert opened == [True]
+    assert opened == [False]
+    if driver == "mongo":
+        return
+    with life.standins(ledger=ledger):
+        if driver == "sqlite":
+            link.connect(tmp_path / "persistent.db")
+        else:
+            def intercept(*args, **kwargs):
+                connect()
+                raise OSError("driver reached")
+
+            monkeypatch.setattr(duckdb, "connect", intercept)
+            monkeypatch.setattr(history, "ensure", Mock())
+            with pytest.raises(OSError, match="driver reached"):
+                history.archive_month(Mock(), tmp_path, "feed", "2026-01", spans=[])
+    assert opened == [False, True]
     ledger.add(life.Row(pid, 9, "launcher", 1, 1, "worker"))
     assert ledger.rows()[0].holds_data
 
@@ -90,7 +105,7 @@ def test_stale_process_lock_has_one_winner(tmp_path, monkeypatch):
 
 
 def test_page_grace_and_hold_on_timeout():
-    rt = Mock()
+    rt = Mock(graceful_stop=True)
     rt.hosted.return_value = [{"sid": "app/db", "platform": "", "spec": {"parts": [{"name": "db", "stop_s": 83}]},
                                "parts": [{"name": "db", "container": "instance", "state": "running"}]}]
     rt.stop.side_effect = TimeoutError("busy")
@@ -104,7 +119,7 @@ def test_page_grace_and_hold_on_timeout():
 
 
 def test_restart_rechecks_silent_stop(monkeypatch):
-    rt = Mock()
+    rt = Mock(graceful_stop=True)
     rt.state.return_value = {"state": "running"}
     rt.stop.return_value = None
     page = Mock()
@@ -121,11 +136,11 @@ def test_restart_rechecks_silent_stop(monkeypatch):
 
 def test_docker_never_arms_a_force_timeout():
     rt = docker.DockerRuntime(["docker"], Mock())
-    rt.run = Mock()
+    rt.run = Mock(return_value=(0, '{"Client":{"Version":"28.1"},"Server":{"Version":"28.1"}}', ""))
     rt.state = lambda name: {"state": "running"}
     with pytest.raises(docker.DockerFailed):
         rt.stop("db", 81)
-    rt.run.assert_called_once_with("stop", "--signal", "TERM", "-t", "-1", "db", timeout=81.0)
+    rt.run.assert_called_with("stop", "--signal", "TERM", "-t", "-1", "db", timeout=81.0)
 
 
 def test_keeper_rechecks_original_process(tmp_path):
@@ -243,3 +258,214 @@ def test_stale_cleanup_does_not_erase_reused_pid():
     ledger.register_holder(88, 11)
     ledger.forget(88, 10)
     assert ledger.rows()[0].holds_data
+
+@pytest.mark.parametrize("contents", ["", "{", '{"rows":[{}]}', '{"rows":[null]}'])
+def test_bad_ledger_allows_open_and_resume_but_vetoes_force(tmp_path, monkeypatch, contents):
+    child = Mock(pid=73)
+    job = Mock(kill_on_close=False)
+    table = life.FakeTable([life.Proc(73, 1, "app", "", 4), life.Proc(os.getpid(), 1, "app", "", 5)])
+    ledger = life.Ledger(tmp_path / "bad", table)
+    ledger.path.write_text(contents)
+    monkeypatch.setattr(life, "_MINE", {})
+    monkeypatch.setattr(life, "_registered", None)
+    monkeypatch.setattr(proc, "started", table.started)
+    monkeypatch.setattr(os, "name", "nt")
+    with life.standins(ledger=ledger):
+        assert life.open_database(lambda path: path, "file.db") == "file.db"
+        life.spawn(["derive"], "charts", "derive", tied=True, job=job, popen=Mock(return_value=child))
+    job.resume.assert_called_once_with(child)
+    assert life.mine("charts")[0].holds_data and not child.kill.called
+    assert ledger.rows() == [] and "unreadable" in ledger.error
+    for pid in (73, os.getpid(), 74):
+        table.rows[pid] = life.Proc(pid, 1, "app", "", 4)
+        out = life.end_trees([table.rows[pid]], life.Signal.KILL, 0, table=table, killer=table, ledger=ledger, rows=[])
+        assert out[0]["how"] == "left"
+    assert not table.sent and ledger.path.read_text() == contents
+
+
+@pytest.mark.parametrize("cause", ["tie", "birth"])
+def test_unstarted_holder_cleanup(monkeypatch, cause):
+    child = Mock(pid=72)
+    job = Mock(kill_on_close=False)
+    if cause == "tie":
+        job.tie.side_effect = OSError("tie failed")
+    monkeypatch.setattr(proc, "started", lambda pid: None)
+    monkeypatch.setattr(os, "name", "nt")
+    with pytest.raises(OSError):
+        life.spawn(["db"], "charts", "scan", job=job, popen=Mock(return_value=child))
+    child.kill.assert_called_once()
+    job.resume.assert_not_called()
+
+
+def test_live_marker_times_out_without_stealing(tmp_path):
+    clock = life.FakeClock()
+    table = life.FakeTable([life.Proc(74, 1, "a", "", 4)])
+    ledger = life.Ledger(tmp_path / "ledger", table, clock, clock.sleep)
+    marker = tmp_path / "ledger.lock"
+    marker.write_text("74 4 live")
+    assert ledger.rows() == [] and "busy" in ledger.error
+    assert clock() < 1006 and marker.read_text() == "74 4 live"
+
+
+def test_guard_unavailable_returns_false(monkeypatch, tmp_path):
+    monkeypatch.setattr(os, "open", Mock(side_effect=OSError("no locks")))
+    assert proc.acquire(tmp_path / "guarded") is False
+
+
+def test_database_registration_does_not_make_foreign_process_a_target():
+    from liminal_libs.stop import SignalCommand
+
+    table = life.FakeTable([life.Proc(74, 1, "other", "other", 4)])
+    ledger = life.MemoryLedger(table)
+    ledger.register_holder(74, 4)
+    cmd = SignalCommand(table=table, ledger=ledger, venvs=[])
+    assert not cmd.liminal_processes()
+
+
+def test_external_runtime_requires_clean_stop():
+    rt = Mock(spec=host.Runtime)
+    with pytest.raises(host.StopFailed, match="graceful_stop"):
+        host._stop_checked(rt, "db", 1)
+    rt.stop.assert_not_called()
+
+
+def test_parent_still_stops_after_page_failure(monkeypatch):
+    parent = Mock()
+    monkeypatch.setattr(host.MachinePlugin, "app_stopping", parent, raising=False)
+    page = object.__new__(host.ContainerHost)
+    page.services_stopping = Mock(side_effect=host.StopFailed("unreachable"))
+    with pytest.raises(host.StopFailed):
+        page.app_stopping()
+    parent.assert_called_once()
+
+
+def test_legacy_docker_uses_only_term():
+    from liminal_libs.docker import stop_container
+
+    run = Mock(return_value='{"Client":{"Version":"23.0"},"Server":{"Version":"20.10"}}')
+    stop_container(run, "db", 4)
+    assert [c.args for c in run.call_args_list[1:]] == [("kill", "--signal", "TERM", "db"), ("wait", "db")]
+
+
+def test_verified_orphan_and_transient_birth(tmp_path, monkeypatch):
+    row = life.Row(74, 4, "host:mongo", 9, 1, "mongod",
+                   ["mongod", "--port", str(mongo.port()), "--dbpath", str(tmp_path / mongo.MONGO)])
+    monkeypatch.setattr(life, "Ledger", lambda: NS(rows=lambda: [row]))
+    shutdown = Mock(return_value=(True, 74))
+    monkeypatch.setattr(mongo, "_asked_down", shutdown)
+    monkeypatch.setattr(mongo, "stop", lambda **kw: kw["shutdown"]())
+    born = iter([None, 4, None, 4])
+    mongo.keep(tmp_path, NS(wait=lambda delay: True), lambda msg: None, starter=lambda path: None,
+               alive=lambda pid: pid == 74, started_of=lambda pid: next(born))
+    assert shutdown.call_args.args[1] == 74 and shutdown.call_args.args[2][-1] == 4
+
+
+def test_secure_retries_failed_close_after_listener_returns():
+    from liminal_libs import nodes
+
+    event = threading.Event()
+    hillock = NS(secured=event, ended={"stage": "failed"}, shutdown=Mock(side_effect=event.set))
+    nodes._secure(hillock, Mock())
+    hillock.shutdown.assert_called_once()
+
+
+def test_timed_delivery_workers_do_not_pin_exit(monkeypatch):
+    monkeypatch.setattr(life, "_holder_pid", None)
+    seen = []
+    obj = NS(close=lambda: seen.append(threading.current_thread().daemon))
+    life.deliver(obj, life.Signal.TERM, life.deadline_in(1), within=True)
+    life.deliver_all([("a", obj)], life.Signal.TERM, life.deadline_in(1))
+    assert seen == [True, True]
+    obj.holds_data = True
+    life.deliver(obj, life.Signal.TERM, life.deadline_in(1), within=True)
+    assert seen[-1] is False
+
+
+def test_failed_final_flush_keeps_recovery_copy(tmp_path, monkeypatch):
+    import json
+
+    recorder = live.Recorder(tmp_path / "fake", coins=(), sources=(), log=lambda msg: None)
+    monkeypatch.setattr(live, "FLUSH_SECONDS", 0)
+    recorder._store = Mock(side_effect=OSError("locked"))
+    recorder._accept("feed", "A", {"id": 1})
+    with pytest.raises(RuntimeError, match="recovery"):
+        recorder._finish(object(), [])
+    assert json.loads(next(tmp_path.glob("pending-*.json")).read_text()) == [["feed", "A", [{"id": 1}]]]
+    assert recorder._store.call_count == 3 and recorder._pending == 1
+
+
+def test_late_producer_reported(tmp_path):
+    recorder = live.Recorder(tmp_path / "fake", coins=(), sources=())
+    recorder.flush = Mock()
+    thread = Mock()
+    thread.name = "feed"
+    with pytest.raises(TimeoutError, match="feed"):
+        recorder._finish(object(), [thread])
+    assert thread.join.call_args.args[0] <= 30
+
+def test_repaired_ledger_protects_unrecorded_holder_but_not_reused_pid(tmp_path):
+    table = life.FakeTable([life.Proc(73, 1, "feed", "", 4)])
+    ledger = life.Ledger(tmp_path / "ledger", table)
+    ledger.report_error(OSError("busy"), 73, 4)
+    for birth, expected in [(4, "left"), (5, "killed")]:
+        table.rows[73] = life.Proc(73, 1, "feed", "", birth)
+        out = life.end_trees([table.rows[73]], life.Signal.KILL, 0, table=table, killer=table,
+                             ledger=ledger, rows=[])
+        assert out[0]["how"] == expected
+
+
+def test_memory_uri_is_not_a_holder(monkeypatch):
+    register = Mock()
+    monkeypatch.setattr(life, "register_data_holder", register)
+    life.open_database(Mock(), "file:shared?mode=memory&cache=shared", uri=True)
+    register.assert_not_called()
+
+def test_failed_close_retried_while_listening(monkeypatch):
+    from liminal_libs import nodes
+
+    failed = {"stage": "failed"}
+    hill = NS(ended=failed, term=Mock())
+    timers = []
+    monkeypatch.setattr(threading, "Timer", lambda seconds, target: timers.append(target) or Mock())
+    nodes._retry_close(hill, failed)
+    timers[0]()
+    hill.term.assert_called_once()
+    hill.ended = {"stage": "late"}
+    timers[0]()
+    hill.term.assert_called_once()
+
+
+def test_unknown_birth_allows_open_and_vetoes_force(tmp_path, monkeypatch):
+    table = life.FakeTable()
+    ledger = life.Ledger(tmp_path / "unknown", table)
+    monkeypatch.setattr(life, "_registered", None)
+    with life.standins(ledger=ledger):
+        assert life.open_database(lambda path: path, "db") == "db"
+    assert ledger.unrecorded(os.getpid())
+
+def test_recorder_retains_only_copy_if_recovery_disk_full(tmp_path, monkeypatch):
+    recorder = live.Recorder(tmp_path / "fake", coins=(), sources=(), log=lambda msg: None)
+    monkeypatch.setattr(live, "FLUSH_SECONDS", 0)
+    recorder._store = Mock(side_effect=[OSError("busy")] * 3 + [1])
+    recorder._save_pending = Mock(side_effect=OSError("full"))
+    recorder._accept("feed", "A", {"id": 1})
+    recorder._finish(object(), [])
+    recorder._save_pending.assert_called_once()
+    assert recorder._store.call_args.args[1]["feed", "A"] == [{"id": 1}]
+    assert recorder._pending == 0
+
+def test_charts_cannot_supply_kill_on_close(monkeypatch):
+    monkeypatch.setattr(os, "name", "nt")
+    launch = Mock()
+    with pytest.raises(ValueError, match="kill-on-close"):
+        life.spawn(["scan", "--fetch"], "charts", "scan", tied=True,
+                   job=Mock(kill_on_close=True), popen=launch)
+    launch.assert_not_called()
+
+
+def test_unreadable_force_guard_reports_left(monkeypatch, tmp_path):
+    table = life.FakeTable([life.Proc(74, 1, "app", "", 4)])
+    ledger = life.Ledger(tmp_path / "ledger", table)
+    monkeypatch.setattr(os, "open", Mock(side_effect=PermissionError("blocked")))
+    result = life.end_trees([table.rows[74]], life.Signal.KILL, 0, table=table, killer=table, ledger=ledger)
+    assert result[0]["how"] == "left" and "unreadable" in result[0]["why"] and not table.sent

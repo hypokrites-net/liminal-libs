@@ -745,6 +745,7 @@ class Runtime:
     engine. A container plugin gives one per target (`runtime_of`): DockerRuntime, or a mechanism of its own."""
 
     mechanism = ""
+    graceful_stop = False  # opt in only if stop cannot escalate
 
     def fit(self, spec: ServiceSpec | None) -> Fit:
         return Fit()
@@ -844,7 +845,9 @@ class Runtime:
         raise NotImplementedError
 
     def stop(self, container: str, seconds: int) -> None:
-        """Ask for graceful shutdown. Raise if still running after seconds. Never force."""
+        """Ask for graceful shutdown. Raise if still running after seconds. Never force.
+        Set graceful_stop = True only when both the client and engine guarantee this.
+        """
         raise NotImplementedError
 
     def rename(self, container: str, new: str) -> None:
@@ -985,11 +988,13 @@ class _SvcState:
 
 
 class StopFailed(Refusal):
-    """A stop could not be confirmed. Even rollback must leave the service alone."""
+    """A stop could not be confirmed. Leave this part alone and retain its service hold."""
 
 
 def _stop_checked(rt, name, seconds):
     try:
+        if getattr(rt, "graceful_stop", False) is not True:
+            raise RuntimeError("runtime has not declared graceful_stop")
         if rt.stop(name, seconds) is False:
             raise RuntimeError("stop refused")
         state = rt.state(name)
@@ -2662,8 +2667,6 @@ class ContainerHost(MachinePlugin):
                 return True
         except StopFailed as e:
             work.line(f"{cname} could not be removed: {e}")
-            if aside is not None:
-                raise
             return False
         except C.LogNotKept:  # said where it was refused
             work.line(f"{cname} is left as it is, stopped")
@@ -2995,13 +2998,19 @@ class ContainerHost(MachinePlugin):
         return {"said": f"{sid} runs on {t.id}", "ok": True}
 
     def _do_stop(self, work, t, rt, spec, sid):
-        parts = spec.parts if spec else ()
-        for part in reversed(parts):
-            cname = C.container_name(sid, part.name)
-            st = rt.state(cname) or {}
-            if st.get("state") in ("running", "restarting", "paused"):
-                _stop_checked(rt, cname, part.stop_s)
-                work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
+        ran = []
+        try:
+            for part in reversed(spec.parts if spec else ()):
+                cname = C.container_name(sid, part.name)
+                st = rt.state(cname) or {}
+                if st.get("state") in RUNNING:
+                    _stop_checked(rt, cname, part.stop_s)
+                    ran.append((cname, part))
+                    work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
+        except StopFailed as error:
+            work.line(str(error))
+            self._started_again(work, t, rt, sid, ran)
+            raise
         self._let_go(t, sid, work.line)
         return {"said": f"{sid} stopped on {t.id}", "ok": True}
 
@@ -3657,10 +3666,10 @@ class ContainerHost(MachinePlugin):
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
             self._proven(work, rt, sid, [part.name for part in spec.parts])  # every part answered
-        except StopFailed:
-            raise
-        except BaseException:
-            self._undo_update(work, t, rt, sid, done, names)
+        except BaseException as error:
+            if isinstance(error, StopFailed):
+                work.line(str(error))
+            self._undo_update(work, t, rt, sid, done, names, retain=isinstance(error, StopFailed))
             if backup_dir is not None:
                 work.line(f"its backup is {backup_dir}: the new version may already have changed the data")
             raise
@@ -3668,7 +3677,7 @@ class ContainerHost(MachinePlugin):
             self.forget_targets()
         return {"said": f"{sid} updated on {t.id}", "ok": True, "backup": str(backup_dir) if backup_dir else ""}
 
-    def _undo_update(self, work: Work, t: Target, rt: Runtime, sid: str, done: list[dict], names: list) -> None:
+    def _undo_update(self, work: Work, t: Target, rt: Runtime, sid: str, done: list[dict], names: list, *, retain=False) -> None:
         """A failed or cancelled update taken back (1.111.0), the parts in their reverse order: first each new
         container, stopped where it runs and then removed; then each one that ran before named back, and started again
         where it ran. Where a new container cannot be removed the one before is left named as it is (…-before, where
@@ -3710,7 +3719,8 @@ class ContainerHost(MachinePlugin):
         if unfinished and not self._keeps_before(rt):
             with self._svc.lock:
                 self._svc.unfinished[sid] = unfinished
-        self._let_go_stopped(work, t, rt, sid, names, say=False)  # every part's, those it never reached too
+        if not retain and not stuck:
+            self._let_go_stopped(work, t, rt, sid, names, say=False)  # every part's, those it never reached too
 
     def _grant_from_hosted(self, rt: Runtime, sid: str) -> dict:
         for s in rt.segments():
@@ -3802,7 +3812,9 @@ class ContainerHost(MachinePlugin):
                 self._put_back(work, rt, sid, puts, began)
             else:
                 work.check()  # the last look for a Cancel before the swap
-        except StopFailed:
+        except StopFailed as error:
+            work.line(str(error))
+            self._started_again(work, t, rt, sid, ran)
             raise
         except BaseException:
             if began:  # a volume may hold the backup: never started again on it; said in the refusal
@@ -4023,7 +4035,9 @@ class ContainerHost(MachinePlugin):
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
             self._proven(work, rt, sid, [part.name for part in spec.parts])  # 1.111.0: made again, and it answered
-        except StopFailed:
+        except StopFailed as error:
+            work.line(str(error))
+            self._started_again(work, t, rt, sid, ran)
             raise
         except BaseException:
             # 1.111.0: what the firewall opened for it is closed again (an Expose… that closes opened nothing); its
@@ -4063,7 +4077,9 @@ class ContainerHost(MachinePlugin):
                 self._remove_after(work, rt, kept[cname])
                 removed.append(cname)
                 work.line(f"{cname} removed (never its volumes)")
-        except StopFailed:
+        except StopFailed as error:
+            work.line(str(error))
+            self._started_again(work, t, rt, sid, ran)
             raise
         except BaseException:
             if not removed:
@@ -4228,10 +4244,12 @@ class ContainerHost(MachinePlugin):
         self._stop_page_services()
 
     def app_stopping(self) -> None:
-        self.services_stopping()
-        parent = getattr(super(), "app_stopping", None)
-        if callable(parent):
-            parent()
+        try:
+            self.services_stopping()
+        finally:
+            parent = getattr(super(), "app_stopping", None)
+            if callable(parent):
+                parent()
 
     def detach(self) -> None:
         """Plans are forgotten at every detach; only a detach because you turned it off cancels works and stops

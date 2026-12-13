@@ -4619,3 +4619,31 @@ def test_a_log_its_engine_keeps_none_of_says_its_reason_masked_and_cut(world):
     assert said.startswith(head) and said.endswith("), so no log was lost"), said
     why = said[len(head):-len("), so no log was lost")]
     assert "Hunter2Secret" not in said and len(why) <= CH.WHY_WORDS and why.endswith("…"), why
+
+@pytest.mark.parametrize("action", ["update", "expose", "rollback", "remove", "restart"])
+def test_second_stop_failure_restores_only_clean_parts(world, action):
+    spec = _with_agent()
+    if action == "rollback":
+        _updated(world, spec)
+    else:
+        world.grant()
+        assert world.carry("install", spec_=spec)["ok"]
+    before = _states(world)
+    stops = []
+
+    def fail_second(args):
+        stops.append(args[-1])
+        if len(stops) == 2:
+            raise TimeoutError("still saving")
+
+    world.fake.before["stop"] = fail_second
+    world.fake.calls.clear()
+    kwargs = {"spec_": W.newer(spec)} if action == "update" else {}
+    if action == "expose":
+        kwargs = {"options": {"lan": True}}
+    end = world.carry(action, **kwargs)
+    assert not end["ok"] and "still saving" in " ".join(end["lines"]), end["lines"]
+    assert _states(world) == before
+    starts = [args[-1] for args in world.fake.argv_of("start")]
+    assert stops[0] in starts and stops[1] not in starts
+    assert all(action != "let_go" for action, _ in world.wsl.asked)

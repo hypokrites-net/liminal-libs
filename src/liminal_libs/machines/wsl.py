@@ -186,31 +186,72 @@ NO_SYSTEMD = "LIMINAL-NO-SYSTEMD"
 # A guest without systemd must become idle on its own.
 DRAIN_SCRIPT = r"""set -eu
 if [ -S /var/run/docker.sock ]; then
-    ids=$(docker --host unix:///var/run/docker.sock ps -q)
+    engine() { docker --host unix:///var/run/docker.sock "$@"; }
+    ids=$(engine ps -q)
+    versions=$(engine version --format '{{.Client.Version}} {{.Server.Version}}')
+    modern=$(printf '%s' "$versions" | awk 'NF == 2 && int($1) >= 23 && int($2) >= 23 {print "yes"}')
     for id in $ids; do
-        docker --host unix:///var/run/docker.sock stop --signal TERM -t -1 "$id" >/dev/null
+        if [ "$modern" = yes ]; then
+            timeout 60 docker --host unix:///var/run/docker.sock stop --signal TERM -t -1 "$id" >/dev/null ||
+                { echo "container left: $id" >&2; exit 1; }
+        else
+            engine kill --signal TERM "$id" >/dev/null
+        fi
     done
-    remaining=$(docker --host unix:///var/run/docker.sock ps -q)
+    for attempt in $(seq 60); do
+        remaining=$(engine ps -q)
+        [ -n "$remaining" ] || break
+        sleep 1
+    done
+    remaining=$(engine ps -q)
     [ -z "$remaining" ] || { echo "containers still running: $remaining" >&2; exit 1; }
 fi
 if [ "$(cat /proc/1/comm)" = systemd ]; then
-    units=$(systemctl list-units --type=service --state=running --plain --no-legend --no-pager)
-    services=$(printf '%s\n' "$units" | awk 'NF {print $1}')
-    for u in $services; do
+    units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
+    set --
+    sockets=
+    for u in $(printf '%s\n' "$units" | awk 'NF {print $1}'); do
         case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
-        systemctl kill --kill-whom=main --signal=TERM "$u"
-        for attempt in $(seq 60); do
-            state=$(systemctl show -p ActiveState --value "$u")
-            case "$state" in active|deactivating) sleep 1;; *) break;; esac
+        set -- "$@" "$u"
+        triggers=$(systemctl show -p TriggeredBy --value "$u")
+        for trigger in $triggers; do
+            case "$trigger" in *.socket) sockets="$sockets $trigger";; esac
         done
-        [ "$state" = inactive ] || { echo "$u left ($state)" >&2; exit 1; }
     done
+    if [ "$#" -gt 0 ]; then
+        # Keep systemd from escalating after our client stops waiting.
+        override=zz-liminal-drain-$$.conf
+        for u do
+            dir="/run/systemd/system/$u.d"
+            mkdir -p "$dir"
+            printf '[Service]\nSendSIGKILL=no\nTimeoutStopSec=infinity\n' > "$dir/$override"
+        done
+        systemctl daemon-reload
+        for u do
+            [ "$(systemctl show -p SendSIGKILL --value "$u")" = no ] || { echo "$u left: unsafe stop" >&2; exit 1; }
+        done
+        # Include activation sockets in the same transaction as their services.
+        systemctl stop --no-block "$@" $sockets
+        for attempt in $(seq 60); do
+            left=
+            for u do
+                state=$(systemctl show -p ActiveState --value "$u")
+                case "$state" in inactive) ;; *) left="$left $u ($state)";; esac
+            done
+            [ -n "$left" ] || break
+            sleep 1
+        done
+        [ -z "$left" ] || { echo "services left:$left (no-force overrides retained in /run until reboot)" >&2; exit 1; }
+        for u do rm -f "/run/systemd/system/$u.d/$override"; done
+        systemctl daemon-reload
+    fi
     units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
     for u in $(printf '%s\n' "$units" | awk 'NF {print $1}'); do
         case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
         echo "$u still running" >&2
-        exit 1
+        failed=yes
     done
+    [ -z "${failed:-}" ] || exit 1
 fi
 sync
 echo drained
@@ -528,15 +569,20 @@ class Wsl:
         out = self.run(name, "sh", "-c", DRAIN_SCRIPT, user="root", timeout=600)
         if out.strip() != "drained":
             raise WslError(f"{name}: guest drain not confirmed: {out.strip()}")
-        if drained is not None and _running(self.distribution(name)):
-            drained()
+        if _running(self.distribution(name)):
+            if drained is not None:
+                drained()
+            else:
+                for distro, session in self.left_sessions():
+                    if distro.casefold() == name.casefold() and session.poll() is None:
+                        session.terminate()
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             current = self.distribution(name)
             if current and current.state == "Stopped":
                 return out
             time.sleep(0.5)
-        raise WslError(f"{name} left running: services or sessions still active")
+        raise WslError(f"{name} left running: services or sessions still active. Close attached shells and apps, then retry")
 
     def run(self, name: str, *command: str, user: str | None = None, stdin: str | None = None, timeout: float = TIMEOUT_S, out=None) -> str:
         """A command in the distribution (as `user`, root when said), its output; WslError with the error's

@@ -32,6 +32,7 @@ from __future__ import annotations
 import ctypes
 import enum
 import json
+import logging
 import os
 import re
 import signal as _signals
@@ -69,7 +70,7 @@ PR_SET_PDEATHSIG = 1
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000  # a data holder leaves its starter's jobs (one that ends them with it) (1.88.4)
 IN_STARTERS_JOB = "in its starter's job: it allows no breakaway"  # a data holder's tie, when it could not leave them
 DATA_KINDS = ("mongod",)  # a ledger row of these kinds holds data (1.88.4)
-DATA_OWNERS = ("host:mongo",)  # ... and of these owners: the MongoDB host and the mongod it keeps
+DATA_OWNERS = ("host:mongo", "charts")  # Charts commands can open the store after launch.
 DATA_EXES = ("mongod", "mongod.exe")  # a process running these holds data, written in the ledger or not
 KILL_HINT = "run again with --kill to force what holds no data"
 
@@ -193,9 +194,15 @@ def _told(obj, sig: Signal, deadline: float, sender) -> str:
     return "nothing"
 
 
+def _timed_worker_may_exit(obj):
+    # Never abandon a close in a process known to hold files. Plugin nodes also
+    # run their own supervised non-daemon worker for the entire close.
+    return not (getattr(obj, "holds_data", False) is True or _holder_pid == os.getpid())
+
+
 def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", within: bool = False,
             clock: Callable[[], float] | None = None) -> dict:
-    """`sig` passed to `obj`: its own `signal` when it has one; else, for TERM, its `app_stopping` or its `close`. What
+    """`sig` passed to `obj`: its own `signal` when it has one; else its `app_stopping` or its `close`. What
     came of it: {"name", "how": signalled | stopped | closed | nothing | refused | failed | late, "why"}. Nothing
     raised. `within`: the object is given until `deadline` and no longer (its answer waited for on a thread of its
     own): one that has not answered by then is "late", and what it started (spawn, owned by `name`) is asked again,
@@ -216,7 +223,7 @@ def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", with
     if within:
         # what it is given, read before it starts: a stand-in clock its own end moves would otherwise leave it none
         given = left(deadline, clock)
-        worker = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=False)
+        worker = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=_timed_worker_may_exit(obj))
         worker.start()
         worker.join(given)
         if worker.is_alive():
@@ -258,7 +265,7 @@ def deliver_all(items, sig: Signal, deadline: float, sender=None, grace: float =
         def run(name=name, obj=obj) -> None:
             box[name] = deliver(obj, sig, deadline, sender=sender, name=name)
 
-        t = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=False)
+        t = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=_timed_worker_may_exit(obj))
         t.start()
         threads.append((name, t))
     for _, t in threads:
@@ -525,12 +532,21 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
                       "asked": round(max(clock() - began, 0.0), 1)}
 
     def kill(p: Proc) -> None:
+        try:
+            force_one(p)
+        except (OSError, ValueError, TypeError) as exc:
+            said(p, "left", f"process ledger unreadable: {exc}")
+
+    def force_one(p: Proc) -> None:
         # Serialize the last identity check and force request with first-open registration.
         with registry._held() if registry is not None else nullcontext():
             if not _same(table, p):
                 said(p, "gone", "it had ended (or its id is another's now)")
                 return
-            if registry is not None and holds_data(p, registry._read()):
+            if registry is not None and registry.error:
+                said(p, "left", registry.error)
+                return
+            if registry is not None and (registry.unrecorded(p.pid) or holds_data(p, registry._read())):
                 holders.add(p.pid)
                 said(p, "left", "registered as holding data during shutdown")
                 return
@@ -628,6 +644,7 @@ class Ledger:
 
     def __init__(self, path: Path | None = None, table=None, clock: Callable[[], float] | None = None,
                  sleep: Callable[[float], None] | None = None):
+        self.error = ""
         self._path = Path(path) if path is not None else None
         self.table = table or OsTable()
         self._lock = threading.Lock()
@@ -641,20 +658,34 @@ class Ledger:
     def _read(self) -> list[Row]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
+        except RecursionError as exc:
+            raise ValueError("invalid process ledger nesting") from exc
         except FileNotFoundError:
             return []
         rows = []
         if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
             raise ValueError("invalid process ledger")
         for d in data["rows"]:
-            rows.append(Row(**{k: d[k] for k in Row.__dataclass_fields__ if k in d}))
+            if not isinstance(d, dict):
+                raise ValueError("invalid process row")
+            row = Row(**{k: d[k] for k in Row.__dataclass_fields__ if k in d})
+            if (type(row.pid) is not int or type(row.started) is not int or not isinstance(row.owner, str)
+                    or type(row.owner_pid) is not int or not isinstance(row.at, (float, int))
+                    or not isinstance(row.kind, str) or not isinstance(row.command, list)
+                    or not isinstance(row.tie, str) or any(not isinstance(word, str) for word in row.command)
+                    or type(row.holds_data) is not bool):
+                raise ValueError("invalid process identity")
+            rows.append(row)
         return rows
 
     def _write(self, rows: list[Row]) -> None:
         path = self.path
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.new")
-        tmp.write_text(json.dumps({"rows": [asdict(r) for r in rows]}, indent=1), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as stream:
+            json.dump({"rows": [asdict(r) for r in rows]}, stream, indent=1)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(tmp, path)
 
     @contextmanager
@@ -665,11 +696,14 @@ class Ledger:
             me = os.getpid()
             mark = f"{me} {self.table.started(me)} {threading.get_ident()}-{time.time_ns()}"
             seen, since = None, self._clock()
+            deadline = since + 5
             while True:
                 try:
                     fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                     break
                 except FileExistsError:
+                    if self._clock() >= deadline:
+                        raise TimeoutError("process ledger marker busy")
                     said = _said(lock)
                     if said != seen:
                         seen, since = said, self._clock()
@@ -704,13 +738,42 @@ class Ledger:
                 and self.table.started(r.pid) in (None, r.started)]
 
     def rows(self) -> list[Row]:
-        """The rows of processes still running (the others dropped from the file)."""
-        with self._held():
-            rows = self._read()
-            live = self._live(rows)
-            if len(live) != len(rows):
-                self._write(live)
-            return live
+        """Best effort discovery only. Force always re-reads under the writer lock."""
+        try:
+            with self._held():
+                rows = self._read()
+                live = self._live(rows)
+                if len(live) != len(rows):
+                    self._write(live)
+                self.error = ""
+                return live
+        except (OSError, ValueError, TypeError) as exc:
+            self.report_error(exc)
+            return []
+
+    def report_error(self, exc, pid=None, born=None):
+        self.error = f"process ledger unreadable: {exc}"
+        logging.getLogger(__name__).warning(self.error)
+        if pid is not None:
+            # Preserve a veto even after a transient write failure or ledger repair.
+            try:
+                marker = self._veto(pid)
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(str(born) if born is not None else "", encoding="ascii")
+            except OSError as error:
+                logging.getLogger(__name__).error("cannot mark holder %s: %s", pid, error)
+
+    def _veto(self, pid):
+        return self.path.with_name(f"{self.path.name}.{pid}.holder")
+
+    def unrecorded(self, pid):
+        """A failed registration protects this identity even if the ledger is repaired."""
+        try:
+            birth = self._veto(pid).read_text(encoding="ascii")
+        except FileNotFoundError:
+            return False
+        current = self.table.started(pid)
+        return not birth.isdecimal() or current is None or int(birth) == current
 
     def add(self, row: Row) -> None:
         with self._held():
@@ -743,20 +806,27 @@ class Ledger:
 
 _registration_lock = threading.Lock()
 _registered = None
+_holder_pid = None
 
 
 def register_data_holder() -> None:
     """Protect this process before its first database open, including after fork."""
-    global _registered
+    global _registered, _holder_pid
+    _holder_pid = os.getpid()
     ledger = _ledger()
     identity = (os.getpid(), ledger.path, _STANDINS.get("ledger"))
     with _registration_lock:
         if identity == _registered:
             return
-        born = ledger.table.started(identity[0])
-        if born is None:
-            raise OSError("cannot identify the database owner")
-        ledger.register_holder(identity[0], born)
+        born = None
+        try:
+            born = ledger.table.started(identity[0])
+            if born is None:
+                raise OSError("cannot identify the database owner")
+            ledger.register_holder(identity[0], born)
+        except (OSError, ValueError, TypeError) as exc:
+            ledger.report_error(exc, identity[0], born)
+            return
         _registered = identity
 
 
@@ -926,8 +996,7 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     `holds_data` (1.88.4; mongod, the MongoDB host, a server that keeps data): written so in its row (never forced by
     end_trees), and never in a job that ends it with its owner (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE): tied or not, it
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
-    allow it: noted in its row where they do not), and on Linux no PR_SET_PDEATHSIG. Its owner dying never ends it; the
-    next keeper leaves it alone."""
+    allow it: otherwise launch is refused), and on Linux no PR_SET_PDEATHSIG."""
     supplied = kwargs.get("env")
     kwargs["env"] = command_env(supplied)
     if kind == "host" and supplied is not None and "LIMINAL_DB" in supplied:
@@ -964,49 +1033,37 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     suspended = bool(holder is not None and holder.can_resume())
     if suspended:
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | CREATE_SUSPENDED
-    noted = ""
     if nt and holds_data:
-        try:
-            child = popen(args, **{**kwargs, "creationflags": kwargs.get("creationflags", 0) | CREATE_BREAKAWAY_FROM_JOB})
-        except PermissionError:  # a job of its starter's that allows no breakaway: started in it, and said so
-            child = popen(args, **kwargs)
-            noted = IN_STARTERS_JOB
-    else:
-        child = popen(args, **kwargs)
-    if holder is not None:
-        try:
-            tie = holder.tie(child)
-        finally:
-            if suspended and not holds_data and not holder.resume(child):
-                try:
-                    child.kill()  # never left suspended for good
-                finally:
-                    raise OSError(f"{owner}'s {kind} could not be resumed after it was put in its job: ended")
-        if not tied:
-            tie = f"{tie}; untied: it outlives its starter by design"
-    elif not tied:
-        tie = f"{tie}; untied: it outlives its starter by design" if tie else "untied: it outlives its starter by design"
-    if noted:
-        tie = f"{tie}; {noted}" if tie else noted
-    pid = getattr(child, "pid", None)
-    started = _proc.started(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
-    if started is None and suspended and holds_data:
-        raise OSError(f"{owner}'s {kind} pid {pid} left suspended: start time unknown")
-    if started is None:  # no process to tell apart from a later one with its id (ended already, or a stand-in's)
-        return child
-    row = Row(pid=pid, started=started, owner=owner, owner_pid=os.getpid(),
-              owner_started=_proc.started(os.getpid()), kind=kind, command=[str(a) for a in args], at=time.time(),
-              tie=tie, holds_data=bool(holds_data))
-    with _MINE_LOCK:
-        _MINE[row.pid] = row
+        # Refuse an inherited job that may kill the child when the parent exits.
+        kwargs["creationflags"] |= CREATE_BREAKAWAY_FROM_JOB
+    child = popen(args, **kwargs)
     try:
-        _ledger(ledger).add(row)
-    except OSError:
-        if suspended and holds_data:
-            raise OSError(f"{owner}'s {kind} pid {pid} left suspended: registration failed")
-        # A running child remains known to this owner in memory.
-    if suspended and holds_data and not holder.resume(child):
-        raise OSError(f"{owner}'s {kind} pid {pid} could not be resumed: left suspended")
+        if holder is not None:
+            tie = holder.tie(child)
+        if not tied:
+            tie = (f"{tie}; " if tie else "") + "untied: it outlives its starter by design"
+        pid = getattr(child, "pid", None)
+        started = _proc.started(pid) if type(pid) is int else None
+        if started is None and suspended and holds_data:
+            raise OSError(f"{owner}'s {kind} pid {pid}: start time unknown")
+        if started is not None:
+            row = Row(pid, started, owner, os.getpid(), _proc.started(os.getpid()), kind,
+                      command=[str(a) for a in args], at=time.time(), tie=tie, holds_data=bool(holds_data))
+            registry = _ledger(ledger)
+            try:
+                registry.add(row)
+            except (OSError, TypeError, ValueError) as exc:
+                registry.report_error(exc, pid if holds_data else None, started)
+    except BaseException:
+        if suspended:
+            child.kill()  # CREATE_SUSPENDED, never resumed, no application code ran
+        raise
+    if suspended and not holder.resume(child):
+        child.kill()  # the OS refused resume, so this child has never run
+        raise OSError(f"{owner}'s {kind} pid {pid} could not be resumed")
+    if started is not None:
+        with _MINE_LOCK:
+            _MINE[row.pid] = row
     return child
 
 
@@ -1036,8 +1093,8 @@ def end_owned(owner: str | None, sig: Signal, deadline: float, *, table=None, ki
     for r in [r for r in rows if r.pid not in still]:
         try:
             _ledger(ledger).forget(r.pid, r.started)
-        except OSError:
-            pass
+        except (OSError, ValueError, TypeError) as exc:
+            _ledger(ledger).report_error(exc)
     return out
 
 
@@ -1307,10 +1364,11 @@ def note(row: Row, ledger: Ledger | None = None) -> Row:
     """A process this process started, written down as spawn writes it (a launcher of its own, a test's stand-in)."""
     with _MINE_LOCK:
         _MINE[row.pid] = row
+    registry = _ledger(ledger)
     try:
-        _ledger(ledger).add(row)
-    except OSError:
-        pass
+        registry.add(row)
+    except (OSError, ValueError, TypeError) as exc:
+        registry.report_error(exc, row.pid if row_holds_data(row) else None, row.started)
     return row
 
 
@@ -1365,6 +1423,15 @@ class MemoryLedger(Ledger):
     def __init__(self, table=None):
         super().__init__(Path("<memory>"), table)
         self.kept: list[Row] = []
+        self.vetoes = {}
+
+    def report_error(self, exc, pid=None, born=None):
+        super().report_error(exc)
+        if pid is not None:
+            self.vetoes[pid] = born
+
+    def unrecorded(self, pid):
+        return pid in self.vetoes and self.vetoes[pid] in (None, self.table.started(pid))
 
     def _read(self) -> list[Row]:
         return list(self.kept)
@@ -1388,5 +1455,13 @@ class MemoryLedger(Ledger):
 
 def open_database(connect, *args, **kwargs):
     """Register before handing control to a database driver."""
-    register_data_holder()
+    path = args[0] if args else kwargs.get("database")
+    memory = path in (":memory:", b":memory:")
+    if kwargs.get("uri") and isinstance(path, str) and path.startswith("file:"):
+        from urllib.parse import parse_qs, urlsplit
+
+        uri = urlsplit(path)
+        memory = uri.path == ":memory:" or parse_qs(uri.query).get("mode") == ["memory"]
+    if not memory:
+        register_data_holder()
     return connect(*args, **kwargs)

@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Callable, Mapping
 
 from .. import logs as _logs
+from ..docker import stop_container
 from ..instances import Refusal
 from . import containers as C
 from .containerhost import Create, Runtime, Staged, lines_of
@@ -151,6 +152,7 @@ class DockerRuntime(Runtime):
     routed traffic comes in on (eth0 inside WSL); `lan` (path, words): how a published port meets your network there."""
 
     mechanism = "docker"
+    graceful_stop = True
 
     def __init__(self, prefix, runner: Callable, streamer: Callable | None = None, *, version: str = "",
                  arch: str = "amd64", wsl: bool = False, trusted=("eth0",), lan=("direct", ""),
@@ -551,8 +553,7 @@ class DockerRuntime(Runtime):
         self.run("start", container, timeout=CHANGE_S)
 
     def stop(self, container: str, seconds: int) -> None:
-        # The daemon waits indefinitely. Only its client has a deadline.
-        self.run("stop", "--signal", "TERM", "-t", "-1", container, timeout=float(seconds))
+        stop_container(lambda *a, **kw: self.run(*a, **kw)[1], container, seconds)
         state = self.state(container)
         if not state or state.get("state") not in ("exited", "created", "dead"):
             raise DockerFailed(f"{container} left: stop not confirmed")

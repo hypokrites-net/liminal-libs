@@ -23,6 +23,21 @@ COMMAND_VAR = "LIMINAL_DOCKER_COMMAND"  # the command: docker (Docker Desktop, R
 TIMEOUT_S = 120.0
 
 
+def stop_container(run, name, seconds):
+    """Use indefinite daemon wait only on a known modern client and daemon."""
+    try:
+        info = json.loads(run("version", "--format", "{{json .}}"))
+        modern = all(int(info[k]["Version"].split(".")[0]) >= 23 for k in ("Client", "Server"))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        modern = False
+    if modern:
+        run("stop", "--signal", "TERM", "-t", "-1", name, timeout=float(seconds))
+    else:
+        # Older stop implementations arm a KILL timer. Send only TERM and bound the waiter.
+        run("kill", "--signal", "TERM", name, timeout=float(seconds))
+        run("wait", name, timeout=float(seconds))
+
+
 class DockerError(Exception):
     pass
 
@@ -216,7 +231,7 @@ class Docker:
         if self.container(name) is None:
             return False
         self.log(f"docker: stopping {name}")
-        self._run("stop", "--signal", "TERM", "-t", "-1", name, timeout=seconds)
+        stop_container(self._run, name, seconds)
         found = self.container(name)
         if found is not None and found.state not in ("exited", "created", "dead"):
             raise DockerError(f"{name} left: stop not confirmed")

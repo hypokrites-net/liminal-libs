@@ -168,7 +168,9 @@ class SignalCommand(_Hillock):
         """What of Liminal's runs: the ledger's rows (each its owner's: `app`, `plugin` or node:plugin when named) and,
         for every app at once, the processes Liminal's by what they run. Never this command or its parents."""
         protect = self.protected()
-        rows = self.ledger.rows()
+        rows = [r for r in self.ledger.rows() if r.owner != "database"]
+        if self.ledger.error:
+            self.say(Line("ledger", "unreadable", None, self.ledger.error))
         if plugin is not None:
             rows = [r for r in rows if r.owner in (plugin, f"node:{plugin}")]
         elif app is not None:

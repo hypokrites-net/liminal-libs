@@ -126,6 +126,7 @@ class PluginHillock(Hillock):
         self.peers: dict[int, dict] = {}
         self._lock = threading.Lock()
         self.secured = threading.Event()
+        self.retry_close = None
         self.ended: dict | None = None  # what its end came to, once ended
         self.interface = interface_of(plugin)
 
@@ -193,6 +194,8 @@ class PluginHillock(Hillock):
                 self.secured.set()
                 if stop_node:
                     self._later(lambda: self._stop(sig.value))
+            elif stop_node and self.retry_close is not None:
+                self.retry_close(out)
             return out
 
         worker = threading.Thread(target=run, name=f"close-{self.name}", daemon=False)
@@ -390,6 +393,26 @@ def reach_or_start(me, name: str, scope: Path | None = None, *, start: bool = Tr
     return {"remote": None, "why": why, "ended": ended}
 
 
+def _retry_close(hillock, failed):
+    """While the listener is still up, retry only this failed attempt."""
+    def retry():
+        if hillock.ended is failed:
+            hillock.term()
+
+    timer = threading.Timer(5, retry)
+    timer.daemon = True
+    timer.start()
+
+
+def _secure(hillock, say):
+    """Keep claims and retry failed closes, never duplicate a late worker."""
+    while not hillock.secured.is_set():
+        if hillock.ended is None or hillock.ended["stage"] == "failed":
+            hillock.shutdown()
+        if not hillock.secured.wait(5):
+            say(f"node close still pending: {hillock.ended}")
+
+
 def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
     """`python -m liminal_libs.nodes serve NAME`: plugin `name` (as the registry finds it) served as its node in this
     process until nobody is attached (or TERM, KILL): its own app holding it, with the user's login (their environment
@@ -417,13 +440,12 @@ def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
     app = NodeApp(log=say, login=EnvironmentLogin(saved=saved_variables))
     node, hillock = plugin_node(found, app, scope, node_factory, own_process=True)
     net.serving(node)
+    hillock.retry_close = lambda failed: _retry_close(hillock, failed)
     restore = lifecycle.install_handlers(_Termer(hillock))
     try:
         why = node.serve()
     finally:
-        if hillock.ended is None:
-            hillock.shutdown()
-        hillock.secured.wait()
+        _secure(hillock, say)
         restore()
         app.terminate(Signal.TERM)
         logbook.terminal_end(2.0)

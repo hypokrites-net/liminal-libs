@@ -25,6 +25,7 @@ feed the Live view and the rail icon. One recorder runs at a time (a lock file b
 from __future__ import annotations
 
 import json
+import tempfile
 import os
 import re
 import socket
@@ -617,10 +618,17 @@ class Recorder:
                 ws.close()
             except Exception as e:
                 self.log(f"live: receive close failed: {e}")
+        deadline = time.monotonic() + 30
+        late = []
         for thread in producers:
             if thread is not None:
-                thread.join()
-        # Keep the store, claims and accepted trades until the write succeeds.
+                thread.join(max(0, deadline - time.monotonic()))
+                if thread.is_alive():
+                    late.append(thread.name)
+        if late:
+            for source in list(self._pulls):
+                self._end_pull(store, source, "cut", "producer still running")
+        failures = 0
         while True:
             try:
                 self.flush(store)
@@ -631,8 +639,35 @@ class Recorder:
                     self._end_pull(store, source, "cut", str(e))
                 if not self._buffer:
                     raise
+                failures += 1
+                if failures >= 3:
+                    try:
+                        recovery = self._save_pending()
+                    except (OSError, ValueError, TypeError) as error:
+                        # Neither destination is safe. Keep the only copy in memory.
+                        self.log(f"live: recovery write failed, trades still pending: {error}")
+                    else:
+                        raise RuntimeError(f"live: unsaved trades kept for recovery in {recovery}") from e
                 time.sleep(FLUSH_SECONDS)
+        if late:
+            raise TimeoutError(f"live: producers left running: {', '.join(late)}")
         self.end_pulls(store)
+
+    def _save_pending(self):
+        """Publish a recovery copy only once every accepted trade is on disk."""
+        path = Path(self.db_path)
+        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False,
+                                         prefix=f"pending-trades-{path.name}-", suffix=".part") as pending:
+            partial = Path(pending.name)
+            try:
+                json.dump([[source, ticker, trades] for (source, ticker), trades in self._buffer.items()], pending)
+                pending.flush()
+                os.fsync(pending.fileno())
+            except Exception:
+                pending.close()
+                partial.unlink(missing_ok=True)
+                raise
+        return partial.rename(partial.with_suffix(".json"))
 
     def _store(self, store, batch, since, heard, subs, now_ms) -> int:
         from .ticks import build_bars

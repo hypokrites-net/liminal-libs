@@ -10,7 +10,6 @@ liminal mongo stop` ends it cleanly (the server's own shutdown).
 """
 from __future__ import annotations
 
-from .lifecycle import open_database
 
 import os
 import subprocess
@@ -80,7 +79,7 @@ def client(timeout_ms: int = 2000):
     with _lock:
         c = _clients.get(port())
         if c is None:
-            c = _clients[port()] = open_database(MongoClient, HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms,
+            c = _clients[port()] = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms,
                                                directConnection=True, appname="liminal")
         return c
 
@@ -96,7 +95,7 @@ def running(timeout_ms: int = 500) -> bool:
         from pymongo.errors import PyMongoError
     except ImportError:
         return False
-    c = open_database(MongoClient, HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms, directConnection=True)
+    c = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms, directConnection=True)
     try:
         c.admin.command("ping")
         return True
@@ -126,7 +125,7 @@ def args(data_dir: Path) -> list[str]:
 def _spawn(argv: list[str]) -> int:
     """Start mongod detached, without a window, outliving this process. Returns its id. Written in the process ledger
     (1.86.0, lifecycle.spawn: owner host:mongo, kind mongod), so liminal-stop finds it when its keeper is gone; not tied
-    to its starter (a later keeper cannot claim it). 1.88.4: written as holding data, so it
+    to its starter (a later keeper can verify an orphan). 1.88.4: written as holding data, so it
     is never forced and never in a job that ends it with its starter (lifecycle.spawn's holds_data)."""
     from . import lifecycle
 
@@ -252,7 +251,7 @@ GONE_GRACE_S = 10.0  # ... and for at least this long
 
 def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, answers=None, ender=None,
          alive=None, started_of=None, clock=time.monotonic, every: float | None = None) -> None:
-    """Monitor availability. Only the keeper that launched a verified server may end it."""
+    """Monitor availability. Only end a verified launch, including one whose keeper is gone."""
     from . import proc
 
     starter, answers = starter or start, answers or running
@@ -262,13 +261,35 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
     # KEEP_SECONDS set afterwards (the charts' keeper test sets it to 0.05) was no longer heard
     every = KEEP_SECONDS if every is None else every
     pid = starter(data_dir)
-    born = started_of(pid) if pid else None
-    log(f"host mongo: {'started' if pid else 'observing unowned server'} on {HOST}:{port()}")
+
+    def birth(process):
+        for _ in range(3):
+            value = started_of(process)
+            if value is not None:
+                return value
+        return None
+
+    born = birth(pid) if pid else None
     if ender is None:
         from . import lifecycle
 
         launched = next((r for r in lifecycle.mine("host:mongo") if r.pid == pid and r.started == born
                          and r.kind == "mongod"), None)
+        if pid is None:
+            for row in lifecycle.Ledger().rows():
+                if row.owner != "host:mongo" or row.kind != "mongod" or not row.command:
+                    continue
+                if alive(row.owner_pid) and (row.owner_started is None or birth(row.owner_pid) in (None, row.owner_started)):
+                    continue
+                try:
+                    folder = Path(row.command[row.command.index("--dbpath") + 1])
+                    number = int(row.command[row.command.index("--port") + 1])
+                except (ValueError, IndexError, TypeError):
+                    continue
+                if (folder.resolve() == (data_dir / MONGO).resolve() and number == port()
+                        and row.started is not None and birth(row.pid) == row.started):
+                    launched, pid, born = row, row.pid, row.started
+                    break
 
         def ender():
             if launched is None or not launched.command:
@@ -276,8 +297,11 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
             expected = (Path(launched.command[0]), data_dir / MONGO, born)
             return globals()["stop"](log=log, shutdown=lambda: _asked_down(port(), pid, expected)[1])
 
+    status = f"monitoring pid {pid}" if pid else "observing unowned server"
+    log(f"host mongo: {status} on {HOST}:{port()}")
+
     def ours_alive() -> bool:
-        return bool(pid) and born is not None and alive(pid) and started_of(pid) == born
+        return bool(pid) and born is not None and alive(pid) and birth(pid) == born
 
     misses, since = 0, None
     try:
@@ -367,7 +391,7 @@ def _asked_down(on_port: int | None = None, pid: int | None = None, expected=Non
     from pymongo import MongoClient
 
     on_port = port() if on_port is None else on_port
-    c = open_database(MongoClient, HOST, on_port, serverSelectionTimeoutMS=2000, directConnection=True)
+    c = MongoClient(HOST, on_port, serverSelectionTimeoutMS=2000, directConnection=True)
     said, sent, answers = None, False, True
     try:
         try:
@@ -385,8 +409,13 @@ def _asked_down(on_port: int | None = None, pid: int | None = None, expected=Non
             opts = c.admin.command("getCmdLineOpts")
             argv = opts.get("argv") or []
             dbpath = opts.get("parsed", {}).get("storage", {}).get("dbPath")
+            current = proc.started(pid)
+            for _ in range(2):
+                if current is not None:
+                    break
+                current = proc.started(pid)
             if (not argv or not dbpath or Path(argv[0]).resolve() != executable.resolve()
-                    or Path(dbpath).resolve() != folder.resolve() or proc.started(pid) != born):
+                    or Path(dbpath).resolve() != folder.resolve() or current != born):
                 return False, None
         if answers:
             c.admin.command("shutdown")

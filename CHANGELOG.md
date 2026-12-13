@@ -9,6 +9,14 @@ T82: one clean-stop contract (cx-core-a-08, G25, cx-platform-infra-19, cx2-libs-
 - Check graceful container stops, respect page service grace periods and drain WSL guests before changes.
 - Join recorder producers and retry pending trades before completion. MongoDB keepers verify ownership before shutdown.
 
+T82b addresses the clean-stop review.
+
+- Use bounded systemd stop jobs in WSL, release idle sessions and list remaining services. Older Docker targets get TERM and a bounded wait.
+- Require runtimes to declare `graceful_stop = True`. Undo successful swaps and restart cleanly stopped parts after a later stop fails.
+- Keep database opens and child resumes working through ledger damage. Refuse unsafe force, bound lock waits and exclude memory stores and MongoDB clients from registration.
+- Keep Charts workers out of kill-on-close jobs, retry failed node closes and verify orphaned MongoDB servers before adoption.
+- Report late recorder producers and preserve a recovery file when repeated final writes fail.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.

@@ -135,6 +135,7 @@ def exclusive(path: Path, sleep=time.sleep):
     guard.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        deadline = time.monotonic() + 5
         while True:
             try:
                 if os.name == "nt":
@@ -149,6 +150,8 @@ def exclusive(path: Path, sleep=time.sleep):
             except OSError as e:
                 if e.errno not in (errno.EACCES, errno.EAGAIN):
                     raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("lock guard busy") from e
                 sleep(0.02)
         yield
     finally:
@@ -156,8 +159,11 @@ def exclusive(path: Path, sleep=time.sleep):
 
 
 def acquire(path: Path) -> bool:
-    with exclusive(path):
-        return _acquire(path)
+    try:
+        with exclusive(path):
+            return _acquire(path)
+    except OSError:
+        return False
 
 
 def _acquire(path: Path) -> bool:

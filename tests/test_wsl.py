@@ -99,6 +99,9 @@ class FakeWsl:
             if not any(n == name for n, _, _ in self.distributions):
                 return 1, b"", b"no such distribution"
             if command == ["sh", "-c", wsl_mod.DRAIN_SCRIPT]:
+                script = command[-1]
+                if self.docker_installed and ("systemctl kill" in script or "systemctl stop --no-block" not in script):
+                    return 1, b"", b"docker.service left (activating)"
                 self.distributions = [(n, "Stopped" if n == name else state, v) for n, state, v in self.distributions]
                 return 0, b"drained", b""
             if command[:2] == ["docker", "--version"]:
@@ -388,3 +391,27 @@ def test_its_services_while_it_runs_and_a_stopped_one_never_started(tmp_path):
     assert st["summary"] == "Liminal-Ubuntu (Stopped, WSL 2): not started to look; Docker inside: installed 28.1.1"  # as last seen
     assert st["engine"] == {"installed": True, "version": "28.1.1", "running": False}
     assert "services" in p.interface()["hooks"]
+
+def test_drain_restart_always():
+    fake = FakeWsl(distributions=[("Ubuntu", "Running", "2")], docker_installed=True)
+    assert Wsl(runner=fake).terminate("Ubuntu") == "drained"
+    assert "SendSIGKILL=no" in wsl_mod.DRAIN_SCRIPT
+    assert 'systemctl stop --no-block "$@" $sockets' in wsl_mod.DRAIN_SCRIPT
+    assert 'if [ "$modern" = yes ]' in wsl_mod.DRAIN_SCRIPT
+    assert "services left:" in wsl_mod.DRAIN_SCRIPT and "seq 60" in wsl_mod.DRAIN_SCRIPT
+
+def test_direct_drain_closes_idle_session_only(monkeypatch):
+    from unittest.mock import Mock
+
+    owned = Mock()
+    owned.poll.return_value = None
+    other = Mock()
+    w = Wsl(runner=FakeWsl(distributions=[("Ubuntu", "Running", "2")]),
+            left=lambda: [("Ubuntu", owned), ("Other", other)])
+    running = w.distribution("Ubuntu")
+    monkeypatch.setattr(w, "distribution", lambda name: running)
+    monkeypatch.setattr(wsl_mod.time, "monotonic", Mock(side_effect=[0, 61]))
+    with pytest.raises(WslError, match="Close attached shells"):
+        w.terminate("Ubuntu")
+    owned.terminate.assert_called_once()
+    other.terminate.assert_not_called()

@@ -283,6 +283,10 @@ class _Nt:
 
 class _Child:
     pid, _handle = 8301, 57
+    killed = False
+
+    def kill(self):
+        self.killed = True
 
 
 def test_a_data_holder_is_never_in_a_kill_on_close_job_and_other_children_stay_tied(monkeypatch):
@@ -308,7 +312,7 @@ def test_a_data_holder_is_never_in_a_kill_on_close_job_and_other_children_stay_t
     assert not made[-1]["creationflags"] & lifecycle.CREATE_BREAKAWAY_FROM_JOB
 
 
-def test_holder_is_registered_before_resume_and_left_on_resume_failure(monkeypatch):
+def test_holder_is_registered_before_resume_and_discarded_on_resume_failure(monkeypatch):
     ledger = MemoryLedger(FakeTable([Proc(8301, 1, "x", "c", 3)]))
     monkeypatch.setattr(lifecycle.os, "name", "nt")
     monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 3)
@@ -319,13 +323,15 @@ def test_holder_is_registered_before_resume_and_left_on_resume_failure(monkeypat
             return 1
 
     job = lifecycle.JobTie(_K32([], "named"), RefuseResume(), kill_on_close=False)
-    with pytest.raises(OSError, match="left suspended"):
+    child = _Child()
+    with pytest.raises(OSError, match="could not be resumed"):
         lifecycle.spawn(["mongod.exe"], owner="host:mongo", kind="mongod",
-                        popen=lambda *a, **k: _Child(), ledger=ledger, job=job)
+                        popen=lambda *a, **k: child, ledger=ledger, job=job)
+    assert child.killed
     assert ledger.kept[0].pid == _Child.pid
 
 
-def test_a_data_holder_whose_starters_job_allows_no_breakaway_is_started_and_said(monkeypatch):
+def test_a_data_holder_whose_starters_job_allows_no_breakaway_is_refused(monkeypatch):
     made = []
 
     def popen(a, **k):
@@ -337,10 +343,9 @@ def test_a_data_holder_whose_starters_job_allows_no_breakaway_is_started_and_sai
     monkeypatch.setattr(lifecycle.os, "name", "nt")
     monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 3)
     ledger = MemoryLedger(FakeTable([Proc(8301, 1, "x", "c", 3)]))
-    lifecycle.spawn(["mongod.exe"], owner="host:mongo", kind="mongod", tied=False, holds_data=True, popen=popen,
-                    ledger=ledger, job=lifecycle.JobTie(_K32([], "named"), _Nt(), name="Local\\liminal-job-t",
-                                                        kill_on_close=False))
-    assert len(made) == 2 and "allows no breakaway" in ledger.kept[0].tie
+    with pytest.raises(PermissionError):
+        lifecycle.spawn(["mongod.exe"], owner="host:mongo", kind="mongod", popen=popen, ledger=ledger)
+    assert len(made) == 1 and not ledger.kept
 
 
 def test_mongod_and_every_host_are_started_as_holding_data(monkeypatch):
