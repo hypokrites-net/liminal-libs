@@ -1,4 +1,4 @@
-BASE=141e229ef1bffbb44f194436405ad3c693985008
+BASE=c044551a4e5aadf9611c2e066d0e9556888da101
 
 # T82b clean-stop review for liminal-libs 1.123.0
 
@@ -129,3 +129,111 @@ The warning came from the traffic-watcher thread. The same isolation guard on an
     354 failed, 4039 passed, 23 skipped, 274 errors in 463.41s (0:07:43)
 
 All 628 base failure and error IDs recurred in the same categories. The sole additional failure was `tests/test_store_instances.py::test_the_real_postgres_plugin_opens_for_a_pick`. The base export skips that case without the adjacent plugin. Here the guard denies the stand-in's SQLite memory database at `tests/test_store_instances.py:34` before the plugin opens anything. Separate runs reproduced the skip and the refusal. The guard and raw logs are excluded from the patches. An unrestricted green suite and behavior on real engines remain unverified.
+
+## T82c clean-stop review
+
+This section supersedes the T82b behavior above. The release remains 1.123.0. Source paths start at `src/liminal_libs/`. Unqualified test names are in `tests/test_clean_stop_contract.py`.
+
+### new-bugs-1
+
+`lifecycle.Ledger.report_error` raises if it cannot write the holder veto. The driver is never called and a suspended child is discarded before it runs. A damaged ledger with a writable veto still permits both operations. Memory opens and discovery remain independent. See `test_double_failure_refuses_only_unprotected_holder` and `test_bad_ledger_allows_open_and_resume_but_vetoes_force`.
+
+### new-bugs-2
+
+Both timed delivery paths use a non-daemon `_CloseWorker`, including plugins that write without opening a libs database. See `test_timed_close_protects_writes_and_reports_survivors` with and without a registered database.
+
+### findings-1-12-11-N4-exemption-never-applies-to-apps
+
+Delivery reports late objects at the shared deadline and grace. On CPython the pre-join callback gives surviving workers one additional shared 2.5-second budget and logs their names. The same test holds two closes open across both reports.
+
+**Limit.** Python still joins non-daemon threads after the callback. A close blocked forever can still prevent interpreter exit. Cutting it off could interrupt a write. A hard exit guarantee requires cooperative cancellation in the plugin or hosting it in a separate supervised process from startup.
+
+### new-bugs-3
+
+`machines/wsl.py` checks every target, including activation sockets, before submitting any stop. Refuse configured stop hooks, unapproved KillMode values, non-TERM signals or a missing no-KILL setting. This deliberately rejects even harmless custom hooks because libs cannot prove their behavior. See `tests/test_wsl_drain.py::test_unsafe_stop`.
+
+### new-bugs-4
+
+Install an EXIT trap before the first drop-in write. Failures identify the override that may remain until reboot. Clear the trap only after removal and reload. See `test_drain_reports_retained_overrides` in the drain tests.
+
+### findings-1-12-1-drain-failed-state-not-accepted
+
+Accept inactive and failed targets only after their stop job clears. The drain tests cover both terminal states and `test_failed_with_outstanding_job_is_not_done`.
+
+### findings-1-12-1-test-matches-script-text
+
+`tests/test_wsl_drain.py` interprets the script's shell subset in Python. Its fake manager tracks sockets, jobs, successive states, files and reloads. `test_drain_restart_always` requires the expected polls and removal of the overrides. A stuck activating unit exhausts the simulated 60 seconds. No shell or guest runs.
+
+### new-bugs-9
+
+Removed the source-based success decision from `FakeWsl`. In the separate script runner, the simulated Docker client and server select TERM-only or an indefinite daemon wait. `test_legacy_guest` varies each version independently. The runner exercises the actual control flow but cannot validate a real guest's shell or systemd version.
+
+### findings-1-12-4-tied-holder-only-charts
+
+A Windows kill-on-close tie now requires an explicit `holds_data=False` declaration. Known holders including integrator writers override it. Unclassified children get a non-killing job so a later open is safe. See `test_future_writers_never_tied` and the explicit nonwriter job tests.
+
+### new-bugs-7
+
+On denied breakaway, retry without that flag only when suspension is available. Check the child's actual job membership before assignment and resume. Silent breakaway can succeed. A launcher that really confines the child to an outside job still requires a launcher change, since libs cannot rule out an inherited kill-on-close limit. See `test_breakaway_retry_checks_suspended_membership`.
+
+### findings-1-12-8-integrator-direct-kill-open
+
+`lifecycle.end_child` requires a matching live launch and applies the locked tree veto. See `test_child_helper_obeys_late_holder_registration`. The direct call remains a T91 change.
+
+### findings-1-12-10-N3-own-kept-session-gentoo
+
+`Wsl.keep_running` records idle keepers and holds for direct terminate calls. Uninstall now uses one drain and checks again after failure. A confirmed natural exit permits removal. For ambiguous states require a matching installed name and a consistent running-only inventory that excludes it. A live guest still blocks deletion. See `tests/test_wsl.py` direct drain and unregister tests and `tests/test_wsl_installs.py::test_guest_drain_failure_blocks_changes`.
+
+### findings-13-24-T82-N7-own-marker-never-recovers
+
+Remember the exact completed token after a failed unlink across Ledger instances. Reclaim it under the OS lock. Other live writers retain their markers. See `test_exact_abandoned_marker_reclaimed_by_next_ledger` and `test_live_marker_times_out_without_stealing`.
+
+### findings-13-24-T82-N10-birth-retry-and-rowless-orphan
+
+Birth probes now wait 25 and 100 ms between attempts. MongoDB startup keeps independent launch evidence in `mongo-launch.json` under the data directory. Adoption still checks the owner, process birth, port and folder. Shutdown verifies executable and server identity. Without trustworthy evidence an existing server remains unowned. See `test_verified_orphan_and_transient_birth`, `test_shutdown_checks_port_ownership` and the rowless test below.
+
+### new-bugs-6
+
+Keep the exclusive `mongo-adoption.lock` claim through the shutdown attempt. A concurrent observer cannot adopt the same orphan. See `test_rowless_mongo_launch_has_only_one_adopter`.
+
+### findings-13-24-T82-C3-legacy-kill-on-stopped-container
+
+After a refused legacy TERM, inspect the current state. Only created, exited or dead confirms success. See `test_legacy_term_race_requires_confirmed_exit`.
+
+### new-bugs-5
+
+Stop, restart, rollback, recreate, remove and update undo leave dependents down after an unconfirmed stop. Update undo can restore names without restarting the old containers. See `tests/test_service_containers.py::test_second_stop_failure_leaves_dependents_down`.
+
+### new-bugs-8
+
+Replay the store's pending batches oldest first before starting producers. Delete each file only after its write succeeds. Claim no coverage across the gap. For a feed disabled since the previous session, restore raw ticks and log that bars could not be rebuilt without its feed metadata. See `test_pending_replay_keeps_failed_copy_and_skips_other_store` and `tests/test_cache_live_publications.py::test_pending_replay_restores_ticks_without_claiming_the_gap`.
+
+### findings-13-24-T82-C1-charts-test-still-fails
+
+Keep backpressure and all admitted trades. `test_refused_flush_preserves_admitted_trades_and_coverage` covers the 18-trade scenario and `test_recorder_budget_includes_pending_write` checks admission.
+
+## Caller changes
+
+- `app/tests/test_review_fixes.py:29-49` must replace the old Charts shedding assertion with admission blocking, retry and unchanged coverage. Libs cannot change the app's test or safely discard accepted trades.
+- T91 must remove the direct `child.kill()` at `store/src/liminal_integrator/fetcher.py:831` in `_kill` (825-835). Use the guarded helper and respect survivors. Declare writers explicitly at line 1006. Libs cannot intercept a raw Popen termination.
+- `incoming/plugin-platform-wsl-gentoo/src/plugin_platform_wsl_gentoo/__init__.py:390` can use `self._drain(name)` for distribution-level hold bookkeeping. The existing direct call now closes this Wsl object's own idle sessions. Libs cannot update the plugin's setup step.
+
+## Undo checks
+
+Each mutation below was run independently in the private copy and restored. Each produced the expected pytest failure.
+
+1. In `lifecycle.py` replace the raise containing `cannot mark holder` with `return`. The double-failure test fails.
+2. Set `_CloseWorker` to `daemon=True`. Both registered and unregistered variants fail.
+3. In `machines/wsl.py` remove `$stop` from `$pre$stop$post`. The ExecStop case fails. Replacing the stop command with `systemctl kill --kill-whom=main --signal=TERM $targets` or reversing the empty-left break condition independently fails both restart cases.
+
+## T82c verification and handoff
+
+The shared worktree refused the Git index lock. Commits are on the same named branch in `target/private`, starting at the BASE above. No push. The patch series is in `target/T82c-handoff/`.
+
+Used the bundled Python 3.12 with existing development packages and `src` first on PYTHONPATH. An uncommitted startup guard blocked actual Windows process creation and network access. SQLite worked. The autouse test environment now routes holder registrations into the test's own temporary folder because the default ledger pointed into an installed app outside the workspace. No engine or guest was started.
+
+- Focused tests covering all changed modules finished with 633 passed, 1 skipped in 37.52 s. This included lifecycle, shutdown, child environment, service containers, both Docker suites, WSL, WSL installs, the script runner, imports, network_196, the environment guard and live cache tests.
+- The recorder and fetch-cache suites together passed all 90 tests. A preliminary direct replay test had left a pull open. Running through recorder startup and finalization closed it.
+- The five mutation checks above failed as expected. Git diff whitespace checks and the 19-heading comparison passed.
+- Claude's T82b result was 4,663 passed, 17 skipped, 0 failed. T82c under isolation with `python -m pytest -q` finished with 4,640 passed, 20 skipped, 42 failed and 4 errors in 247.13 s. This is not a green full suite.
+- Reran the affected cases against an export of `c044551` source with the same harness. All 42 failures and 4 errors matched by test ID and result category. Causes include blocked socket binds, name lookup and helper startup, plus discovery of the enclosing Git workspace and login configuration. The scope and codebase subset without the server test passed all 13 cases with temporary directories outside the checkout. The base comparison covered selected tests only. No unrestricted full run or live Windows job, WSL, Docker or MongoDB check was performed.

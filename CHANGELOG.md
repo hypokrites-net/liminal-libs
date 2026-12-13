@@ -17,6 +17,14 @@ T82b addresses the clean-stop review.
 - Keep Charts workers out of kill-on-close jobs, retry failed node closes and verify orphaned MongoDB servers before adoption.
 - Report late recorder producers and preserve a recovery file when repeated final writes fail.
 
+T82c closes the follow-up review of 1.123.0.
+
+- Refuse unprotected opens and suspended launches when both registration and the veto fail. Recover abandoned ledger markers and keep potential writers outside kill-on-close jobs.
+- Protect close workers through shutdown and report late survivors. Provide a guarded child stop for the integrator.
+- Check guest stop hooks, signals and sockets. Report retained overrides, close owned idle sessions and recheck guest state before uninstall.
+- Confirm legacy Docker exits and leave dependents down when a stop is uncertain.
+- Keep independent MongoDB launch evidence, serialize orphan adoption and replay pending recorder trades on startup.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.
