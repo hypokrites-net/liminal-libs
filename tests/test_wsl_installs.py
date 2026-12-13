@@ -283,3 +283,18 @@ def test_guest_drain_failure_blocks_changes(machine, monkeypatch, action):
              "uninstall": lambda: plugin.uninstall("Ubuntu", True)}[action]()
     assert not fake.renamed and not fake.unregistered and not fake.files and not spawned
     assert all(c[1] != "--terminate" for c in fake.calls)
+
+
+def test_uninstall_after_natural_exit_clears_service_holds(machine, monkeypatch):
+    fake, wsl, folder, _ = machine
+    plugin = UbuntuLike(wsl=wsl, data=folder)
+    plugin._holds["by"]["ubuntu"] = {"docker"}
+    plugin._holds["sessions"]["ubuntu"] = object()
+
+    def failed(name):
+        fake._set(name, "Stopped")
+        raise WslError("drain failed")
+
+    monkeypatch.setattr(plugin, "_drain", failed)
+    assert plugin.uninstall("Ubuntu", accept_risk=True)["ok"]
+    assert not plugin.held_by("Ubuntu") and "ubuntu" not in plugin._holds["sessions"]

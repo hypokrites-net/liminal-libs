@@ -225,36 +225,62 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
         done
     done
     if [ -n "$targets" ]; then
+        check_stop() {
+            pre=$(systemctl show -p ExecStopPre --value "$u")
+            stop=$(systemctl show -p ExecStop --value "$u")
+            post=$(systemctl show -p ExecStopPost --value "$u")
+            signal=$(systemctl show -p KillSignal --value "$u")
+            unsafe=no
+            case "$signal" in 9|KILL|SIGKILL|"") unsafe=yes;; esac
+            if printf '%s\n' "$pre $stop $post" | grep -Ei '(^|[ /;=])(-KILL|-?SIGKILL|--signal[= ](KILL|9)|-s (KILL|9)|--retry[= ][^ ]*/(KILL|9)|-9|(stop|shutdown) --force|(podman|docker) rm (-f|--force))([ /;}]|$)' >/dev/null; then
+                unsafe=yes
+            fi
+            if [ "$unsafe" = yes ]; then
+                echo "$u left: unsafe stop" >&2
+                exit 1
+            fi
+        }
+        for u in $targets; do
+            check_stop
+        done
         override=zz-liminal-drain-$$.conf
-        trap 'echo "no-force overrides may be retained in /run until reboot: $override" >&2' EXIT
+        cleanup() {
+            for u in $targets; do
+                rm -f "/run/systemd/system/$u.d/$override"
+            done
+            systemctl daemon-reload
+        }
+        trap cleanup EXIT
         for u in $targets; do
             section=Service
             case "$u" in *.socket) section=Socket;; esac
             dir="/run/systemd/system/$u.d"
             mkdir -p "$dir"
-            printf '[%s]\nSendSIGKILL=no\nKillSignal=SIGTERM\n' "$section" > "$dir/$override"
+            printf '[%s]\nSendSIGKILL=no\n' "$section" > "$dir/$override"
             if [ "$section" = Service ]; then
                 printf 'TimeoutStopSec=infinity\n' >> "$dir/$override"
             fi
         done
         systemctl daemon-reload
         for u in $targets; do
-            pre=$(systemctl show -p ExecStopPre --value "$u")
-            stop=$(systemctl show -p ExecStop --value "$u")
-            post=$(systemctl show -p ExecStopPost --value "$u")
-            mode=$(systemctl show -p KillMode --value "$u")
-            signal=$(systemctl show -p KillSignal --value "$u")
+            check_stop
             force=$(systemctl show -p SendSIGKILL --value "$u")
-            if [ -n "$pre$stop$post" ] || [ "$force" != no ] || [ "$signal" != 15 ]; then
+            if [ "$force" != no ]; then
                 echo "$u left: unsafe stop" >&2
                 exit 1
             fi
-            if [ "$mode" != control-group ] && [ "$mode" != process ]; then
-                echo "$u left: unsafe stop (KillMode=$mode)" >&2
-                exit 1
-            fi
         done
-        systemctl stop --no-block $targets
+        trap 'echo "no-force overrides may be retained in /run until reboot: $override" >&2' EXIT
+        if ! systemctl stop --no-block $targets; then
+            for u in $targets; do
+                job=$(systemctl show -p Job --value "$u")
+                if [ -n "$job" ]; then
+                    exit 1
+                fi
+            done
+            trap cleanup EXIT
+            exit 1
+        fi
         for attempt in $(seq 60); do
             left=
             for u in $targets; do
@@ -277,10 +303,7 @@ if [ "$(cat /proc/1/comm)" = systemd ]; then
             echo "services left:$left" >&2
             exit 1
         fi
-        for u in $targets; do
-            rm -f "/run/systemd/system/$u.d/$override"
-        done
-        systemctl daemon-reload
+        cleanup
         trap - EXIT
     fi
     units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
@@ -983,6 +1006,7 @@ class WslDistribution(MachinePlugin):
             raise UninstallRefused(f"{target.name} holds Liminal's services: unregistering it deletes them, their data "
                                    f"and what reaches them, for good: {goes}")
         self.wsl.unregister(target.name, drain=self._drain)
+        self._drop_holds(target.name)
         self._tasks["paused"].pop(target.name.lower(), None)
         self._tasks["kept"].pop(target.name.lower(), None)
         self._tasks["left"].pop(target.name.lower(), None)  # ended with it

@@ -26,6 +26,11 @@ class Guest:
         self.jobs = set()
         self.props = {"KillMode": "control-group", "KillSignal": "15"}
         self.files = {}
+        self.writes = []
+        self.functions = {}
+        self.at_stop = {}
+        self.errexit = False
+        self.partial_stop = False
         self.loaded = {}
         self.waited = 0
         self.fail = None
@@ -44,6 +49,8 @@ class Guest:
             self.loaded = self.files.copy()
         elif command == "show":
             _, prop, _, unit = args
+            if prop == "Job" and self.partial_stop and unit in self.jobs:
+                return "42"
             if prop == "TriggeredBy":
                 return "docker.socket"
             if prop == "ActiveState":
@@ -54,12 +61,23 @@ class Guest:
                     if "docker.socket" not in self.jobs:
                         self.state = "activating"
                 return self.state
-            if prop == "SendSIGKILL" and prop not in self.props:
-                settings = next((v for k, v in self.loaded.items() if f"/{unit}.d/" in k), "")
-                return "no" if "SendSIGKILL=no" in settings.splitlines() else "yes"
-            return self.props.get(prop, "")
+            value = self.props.get(prop, "yes" if prop == "SendSIGKILL" else "")
+            for path, content in sorted(self.loaded.items()):
+                if f"/{unit}.d/" in path:
+                    for line in content.splitlines():
+                        key, _, setting = line.partition("=")
+                        if key == prop:
+                            value = setting
+            if prop == "KillSignal":
+                return {"SIGTERM": "15", "SIGKILL": "9", "SIGINT": "2"}.get(value, value)
+            return value
         elif command == "stop":
             assert args[0] == "--no-block"
+            for unit in args[1:]:
+                self.at_stop[unit] = self.systemctl("show", "-p", "KillSignal", "--value", unit)
+            if self.partial_stop:
+                self.jobs.add(args[1])
+                raise Failed
             self.jobs.update(args[1:])
         elif command == "kill":
             self.state = "activating"  # Restart=always
@@ -72,9 +90,13 @@ class Guest:
         if args[0] == "timeout":
             args = args[2:]
         cmd, *args = args
-        if cmd == "systemctl":
+        if cmd in self.functions:
+            self.execute(self.functions[cmd])
+        elif cmd == "set":
+            self.errexit = "e" in args[0]
+        elif cmd == "systemctl":
             return self.systemctl(*args)
-        if cmd == "docker":
+        elif cmd == "docker":
             op = args[2]
             if op == "version":
                 return next(self.versions)
@@ -91,9 +113,10 @@ class Guest:
                 return " ".join(row.split()[0] for row in args[1].splitlines() if row.strip())
             fmt, *values, redirect, path = args
             content = fmt.replace(r"\n", "\n") % tuple(values)
+            self.writes.append(path)
             self.files[path] = (self.files.get(path, "") if redirect == ">>" else "") + content
         elif cmd == "rm":
-            self.files.pop(args[-1])
+            self.files.pop(args[-1], None)
         elif cmd == "sleep":
             self.waited += int(args[0])
         elif cmd == "echo":
@@ -112,6 +135,9 @@ class Guest:
         return re.sub(r"\$\(([^()]*)\)", lambda m: self.command(m[1]), text)
 
     def condition(self, expr):
+        if " | grep " in expr:
+            args = shlex.split(self.expand(expr))
+            return bool(re.search(args[args.index("-Ei") + 1], args[2], re.I))
         if " || " in expr:
             return any(self.condition(e) for e in expr.split(" || "))
         if " && " in expr:
@@ -134,7 +160,14 @@ class Guest:
     def execute(self, lines):
         lines = iter(lines)
         for line in lines:
-            if line.startswith(("for ", "if ")):
+            if line.endswith("() {"):
+                body = []
+                for inner in lines:
+                    if inner == "}":
+                        break
+                    body.append(inner)
+                self.functions[line.split("(")[0]] = body
+            elif line.startswith(("for ", "if ")):
                 yes, no = [], []
                 block, depth = yes, 0
                 for inner in lines:
@@ -163,7 +196,7 @@ class Guest:
             elif line.startswith("case "):
                 _, value, _, patterns, action = line.split(" ", 4)
                 if any(fnmatch.fnmatchcase(self.expand(value).strip('"'), pat)
-                       for pat in patterns[:-1].split("|")):
+                       for pat in patterns[:-1].replace('""', "").split("|")):
                     if action.startswith("continue"):
                         return
                     self.execute([action.split(";;")[0]])
@@ -171,9 +204,18 @@ class Guest:
                 self.trap = shlex.split(line)[1]
             elif re.match(r"\w+=", line):
                 key, value = line.split("=", 1)
-                self.env[key] = self.expand(value.strip('"'))
+                try:
+                    self.env[key] = self.expand(value.strip('"'))
+                except Failed:
+                    if self.errexit:
+                        raise
+                    self.env[key] = ""
             else:
-                self.command(self.expand(line))
+                try:
+                    self.command(self.expand(line))
+                except Failed:
+                    if self.errexit or line.startswith("exit "):
+                        raise
 
     def run(self):
         try:
@@ -183,7 +225,10 @@ class Guest:
             return False
         finally:
             if self.trap and self.trap != "-":
-                self.execute([self.trap])
+                try:
+                    self.execute([self.trap])
+                except Failed:
+                    return False
 
 
 @pytest.mark.parametrize("final", ["inactive", "failed"])
@@ -203,25 +248,51 @@ def test_legacy_guest(versions):
     assert guest.docker == [["kill", "--signal", "TERM", "db"]]
 
 
-@pytest.mark.parametrize("prop,value", [("ExecStop", "podman rm -f"), ("ExecStopPost", "cleanup"),
-                                        ("KillMode", "mixed"), ("KillSignal", "9"), ("SendSIGKILL", "yes")])
+@pytest.mark.parametrize("prop,value", [("ExecStop", "podman rm -f"), ("ExecStopPost", "/bin/kill -9 $MAINPID"),
+                                        ("ExecStop", "stop --retry TERM/10/KILL/5"),
+                                        ("ExecStop", "kill -SIGKILL 123"), ("KillSignal", "9")])
 def test_unsafe_stop(prop, value):
     guest = Guest()
     guest.props[prop] = value
     assert not guest.run() and not guest.jobs
-    assert "unsafe stop" in guest.output[0] and "retained" in guest.output[-1]
+    assert "unsafe stop" in guest.output[0] and not guest.writes
 
 
-@pytest.mark.parametrize("fail", ["daemon-reload", "stop", None])
-def test_drain_reports_retained_overrides(fail):
-    guest = Guest(("activating",))
+def test_graceful_hooks_and_custom_signal_survive_reload():
+    guest = Guest()
+    guest.props.update(KillSignal="2", ExecStop="apachectl graceful-stop", ExecStopPost="rm -f /run/example.pid",
+                       KillMode="mixed", SendSIGKILL="yes")
+    assert guest.run() and guest.at_stop["docker.service"] == "2"
+
+
+def test_later_override_blocks_stop_and_drain_removes_only_its_files():
+    guest = Guest()
+    later = "/run/systemd/system/docker.socket.d/zzz-local.conf"
+    guest.files[later] = "[Socket]\nSendSIGKILL=yes"
+    assert not guest.run() and not guest.jobs and guest.writes
+    assert guest.loaded == guest.files == {later: "[Socket]\nSendSIGKILL=yes"}
+
+
+@pytest.mark.parametrize("fail", ["daemon-reload", "stop"])
+def test_unsubmitted_drain_cleans_up(fail):
+    guest = Guest()
     guest.fail = fail
+    assert not guest.run() and guest.writes and not guest.files and not guest.loaded
+
+
+def test_drain_reports_retained_overrides():
+    guest = Guest(("activating",))
     assert not guest.run() and guest.files and "retained" in guest.output[-1]
-    if not fail:
-        assert guest.waited == 60 and "activating" in guest.output[0]
+    assert guest.waited == 60 and "activating" in guest.output[0]
 
 
 def test_failed_with_outstanding_job_is_not_done():
     guest = Guest(("failed",))
     guest.props["Job"] = "55"
     assert not guest.run() and guest.waited == 60 and guest.files
+
+def test_partial_submission_keeps_protection_for_live_job():
+    guest = Guest()
+    guest.partial_stop = True
+    assert not guest.run() and guest.jobs == {"docker.service"}
+    assert guest.files == guest.loaded and guest.files and "retained" in guest.output[-1]
