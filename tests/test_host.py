@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -72,7 +73,12 @@ def test_nothing_is_cleared_where_no_socket_file_is(ipc):
 
 def test_a_host_is_started_in_a_session_of_its_own_off_windows(monkeypatch, tmp_path, stand_in_environment):
     seen: dict = {}
-    monkeypatch.setattr(hosting.subprocess, "Popen", lambda argv, **kw: seen.update(argv=list(argv), **kw))
+    from liminal_libs import lifecycle
+
+    child = Mock(pid=8071)
+    monkeypatch.setattr(lifecycle, "_MINE", {})
+    monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 5)
+    monkeypatch.setattr(hosting.subprocess, "Popen", lambda argv, **kw: seen.update(argv=list(argv), **kw) or child)
     hosting.Host.start("fetcher", tmp_path / "liminal.db")
     assert seen["argv"][-2:] == ["host", "fetcher"] and seen["env"]["LIMINAL_DB"] == str(tmp_path / "liminal.db")
     assert seen["start_new_session"] is (os.name != "nt")  # a terminal closing there no longer ends the host

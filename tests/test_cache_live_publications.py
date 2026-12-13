@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -316,3 +317,63 @@ def test_pending_replay_restores_ticks_without_claiming_the_gap(store, tmp_path,
     assert not copy.exists()
     assert [row[7] for row in _stored_trades(store)] == ["t1"]
     assert not new._since
+
+@pytest.mark.parametrize("failure", ["invalid", "unreadable", "locked", "malformed"])
+def test_replay_failure_still_starts_stream(store, tmp_path, monkeypatch, failure):
+    import sqlite3
+    from contextlib import nullcontext
+    from liminal_libs import storage
+
+    monkeypatch.setattr(storage, "Store", lambda *a, **kw: nullcontext(store))
+    messages = []
+    rec = _recorder(tmp_path, messages)
+    rec._buffer["coinbase", "BTCUSD"] = [_trade(1)]
+    pending = rec._save_pending()
+    rec = _recorder(tmp_path, messages)
+    if failure in ("invalid", "malformed"):
+        pending.write_text("{" if failure == "invalid" else '[["feed","A",[{}]]]')
+    elif failure == "unreadable":
+        read = type(pending).read_text
+
+        def denied(path, **kwargs):
+            if path == pending:
+                raise PermissionError("unreadable")
+            return read(path, **kwargs)
+
+        monkeypatch.setattr(type(pending), "read_text", denied)
+    else:
+        monkeypatch.setattr(store, "upsert_trades", Mock(side_effect=sqlite3.OperationalError("locked")))
+    started = []
+
+    def start(stream):
+        assert not rec._pulls
+        started.append(stream.source)
+        rec.stop.set()
+
+    monkeypatch.setattr(rec, "_start_stream", start)
+    rec.run()
+    assert started == ["coinbase"]
+    if failure == "locked":
+        assert pending.exists() and any("locked" in msg for msg in messages)
+    else:
+        assert not pending.exists() and list(pending.parent.glob("*.bad-*"))
+        assert any("quarantined" in msg for msg in messages)
+
+
+def test_replay_windows_only_affected_minutes(store, tmp_path, monkeypatch):
+    rec = _recorder(tmp_path, [])
+    later = T0 + 3 * live.DAY_MS
+    rec._buffer["coinbase", "BTCUSD"] = [_trade(1), dict(_trade(2, at_ms=later), withdrawn=True)]
+    pending = rec._save_pending()
+    read = Mock(wraps=store.trades_between)
+    drop = Mock(wraps=store.drop_built_between)
+    monkeypatch.setattr(store, "withdraw_trades", Mock(return_value=[(T0 - 60000) * 1000000]))
+    monkeypatch.setattr(store, "trades_between", read)
+    monkeypatch.setattr(store, "drop_built_between", drop)
+    new = _recorder(tmp_path, [])
+    new._recover_pending(store)
+    new.end_pulls(store)
+    assert not pending.exists()
+    windows = [(at, at + 60000) for at in (T0 - 60000, T0, later)]
+    assert [c.args[-2:] for c in drop.call_args_list] == windows
+    assert [c.args[-2:] for c in read.call_args_list] == [(a * 1000000, b * 1000000) for a, b in windows]

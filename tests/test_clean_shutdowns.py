@@ -271,6 +271,10 @@ class _K32:
         self.calls.append((self.tag, "limits", info._obj.BasicLimitInformation.LimitFlags))
         return 1
 
+    def CloseHandle(self, handle):
+        self.calls.append((self.tag, "close", handle))
+        return 1
+
     def AssignProcessToJobObject(self, job, handle):
         self.calls.append((self.tag, "assign", handle))
         return 1
@@ -302,6 +306,7 @@ def test_a_data_holder_is_never_in_a_kill_on_close_job_and_other_children_stay_t
     lifecycle.spawn(["mongod.exe"], owner="host:mongo", kind="mongod", tied=True, holds_data=True, popen=popen,
                     ledger=ledger)
     assert made[0]["creationflags"] & lifecycle.CREATE_BREAKAWAY_FROM_JOB  # out of its starter's jobs
+    assert calls[-1] == ("named", "close", 6)
     assert ("named", "limits", lifecycle.JOB_BREAKAWAY_OK) in calls  # its own job: no kill on close
     assert not [c for c in calls if c[0] == "owner's"]  # never the owner's kill-on-close job
     assert ledger.kept[0].holds_data and "untied" in ledger.kept[0].tie

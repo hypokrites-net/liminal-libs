@@ -669,7 +669,7 @@ class Recorder:
                 raise
         return partial.rename(partial.with_suffix(".json"))
 
-    def _store(self, store, batch, since, heard, subs, now_ms) -> int:
+    def _store(self, store, batch, since, heard, subs, now_ms, *, replay=False) -> int:
         from .ticks import build_bars
 
         stored = 0
@@ -698,38 +698,44 @@ class Recorder:
                 # The raw ticks are safe. Do not invent derivation metadata.
                 self.log(f"live: recovered {source} trades, feed disabled so bars were not rebuilt")
                 continue
-            lo_ns = min([t["sip_timestamp"] for t in trades] + withdrawn.get((source, ticker), []))
+            stamps = [t["sip_timestamp"] for t in trades] + withdrawn.get((source, ticker), [])
             gone = sum(1 for t in trades if t.get("withdrawn"))
-            lo = lo_ns // 1_000_000 // 60_000 * 60_000  # the minute it starts in
-            if gone:  # a bar whose only trades were withdrawn must go
-                store.drop_built_between(source, ticker, ("second", "minute"), lo, now_ms)
-            # up to the newest trade of the batch too: an exchange clock ahead of this one's must not
-            # leave a trade out of its minute (the next flush starts at its own first trade's minute)
-            hi_ns = max(now_ms * 1_000_000, max(t["sip_timestamp"] for t in trades) + 1)
-            ticks = store.trades_between(source, ticker, lo * 1_000_000, hi_ns)
-            rules, digest = self._tape_rules(store, source) if getattr(stream, "tape_rules", False) else ({}, None)
-            prior = store.close_before(source, ticker, "minute", lo)  # an odd-lot-only first minute keeps it
-            heard_from = streamed.get(source, {}).get(ticker)
-            dids = set()
-            for step, timespan in ((1_000_000_000, "second"), (60_000_000_000, "minute")):
-                bars, _ = build_bars(ticks, step, rules, prior_close=prior)
-                days: dict[int, list[dict]] = defaultdict(list)  # a batch over midnight (UTC): each day's record
-                for b in bars:
-                    days[b["t"] // DAY_MS].append(b)
-                for day, part in days.items():
-                    did = self._derivation(store, stream, ticker, day, rules, digest)
-                    self._built[did] += store.upsert_built_bars(source, ticker, timespan, 1, part, did)
-                    dids.add(did)
-                # held from the first whole bar heard: a bar the stream joined partway through is built
-                # of the trades heard and shown, never claimed whole (it was, from the minute's start,
-                # and baddata.inconsistent judged the feed's own minute by those seconds and pruned it).
-                # Not streamed (gone since): the sync's to download.
-                if heard_from is not None:
-                    whole = -(-heard_from // (step // 1_000_000)) * (step // 1_000_000)
-                    if max(lo, whole) < now_ms:
-                        store.add_coverage(source, ticker, timespan, max(lo, whole), now_ms, origin="ticks")
-            for did in dids:
-                store.set_derivation_rows(did, self._built[did])
+            if replay:
+                # Rebuild whole affected minutes, including the original timestamps
+                # of corrections. Never read or invalidate the intervening days.
+                minutes = sorted({ns // 60_000_000_000 * 60_000 for ns in stamps})
+                windows = [(lo, (lo + 60_000) * 1_000_000) for lo in minutes]
+            else:
+                lo = min(stamps) // 60_000_000_000 * 60_000
+                windows = [(lo, max(now_ms * 1_000_000, max(stamps) + 1))]
+            for lo, hi_ns in windows:
+                if gone:
+                    end_ms = hi_ns // 1_000_000 if replay else now_ms
+                    store.drop_built_between(source, ticker, ("second", "minute"), lo, end_ms)
+                ticks = store.trades_between(source, ticker, lo * 1_000_000, hi_ns)
+                rules, digest = self._tape_rules(store, source) if getattr(stream, "tape_rules", False) else ({}, None)
+                prior = store.close_before(source, ticker, "minute", lo)  # an odd-lot-only first minute keeps it
+                heard_from = streamed.get(source, {}).get(ticker)
+                dids = set()
+                for step, timespan in ((1_000_000_000, "second"), (60_000_000_000, "minute")):
+                    bars, _ = build_bars(ticks, step, rules, prior_close=prior)
+                    days: dict[int, list[dict]] = defaultdict(list)  # a batch over midnight (UTC): each day's record
+                    for b in bars:
+                        days[b["t"] // DAY_MS].append(b)
+                    for day, part in days.items():
+                        did = self._derivation(store, stream, ticker, day, rules, digest)
+                        self._built[did] += store.upsert_built_bars(source, ticker, timespan, 1, part, did)
+                        dids.add(did)
+                    # held from the first whole bar heard: a bar the stream joined partway through is built
+                    # of the trades heard and shown, never claimed whole (it was, from the minute's start,
+                    # and baddata.inconsistent judged the feed's own minute by those seconds and pruned it).
+                    # Not streamed (gone since): the sync's to download.
+                    if heard_from is not None:
+                        whole = -(-heard_from // (step // 1_000_000)) * (step // 1_000_000)
+                        if max(lo, whole) < now_ms:
+                            store.add_coverage(source, ticker, timespan, max(lo, whole), now_ms, origin="ticks")
+                for did in dids:
+                    store.set_derivation_rows(did, self._built[did])
             self._touched.add(ticker)
             last = next((t for t in reversed(trades) if not t.get("withdrawn")), None)
             with self._lock:
@@ -815,15 +821,55 @@ class Recorder:
         """Replay oldest first. Upserts can repeat after a crash before unlink."""
         path = Path(self.db_path)
         prefix = f"pending-trades-{path.name}-"
-        files = [p for p in path.parent.glob("pending-trades-*.json")
-                 if p.stem.rpartition("-")[0] + "-" == prefix]
-        for pending in sorted(files, key=lambda p: p.stat().st_mtime_ns):
-            batch = {(source, ticker): trades for source, ticker, trades
-                     in json.loads(pending.read_text(encoding="ascii"))}
-            # No coverage claim for the gap between recorder sessions.
-            self._store(store, batch, {}, {}, {}, int(time.time() * 1000))
-            pending.unlink()
+        files = []
+        for pending in path.parent.glob("pending-trades-*.json"):
+            if pending.stem.rpartition("-")[0] + "-" == prefix:
+                try:
+                    files.append((pending.stat().st_mtime_ns, pending))
+                except OSError as error:
+                    self._quarantine(pending, error)
+        for _, pending in sorted(files):
+            try:
+                records = json.loads(pending.read_text(encoding="ascii"))
+                if not isinstance(records, list) or not records:
+                    raise ValueError("missing pending batches")
+                batch = {}
+                for source, ticker, trades in records:
+                    if not (isinstance(source, str) and isinstance(ticker, str) and
+                            isinstance(trades, list) and trades and (source, ticker) not in batch):
+                        raise ValueError("invalid pending batch")
+                    for trade in trades:
+                        if (not isinstance(trade, dict) or type(trade["sip_timestamp"]) is not int
+                                or not isinstance(trade["price"], (float, int))
+                                or not isinstance(trade["size"], (float, int))):
+                            raise ValueError("invalid pending trade")
+                    _settle(trades)
+                    batch[source, ticker] = trades
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError) as error:
+                self._quarantine(pending, error)
+                continue
+            try:
+                self._store(store, batch, {}, {}, {}, int(time.time() * 1000), replay=True)
+                pending.unlink()
+            except Exception as error:
+                # Keep this file and later corrections in order for the next start.
+                self.log(f"live: retry {pending.name} later ({error})")
+                for source in list(self._pulls):
+                    try:
+                        self._end_pull(store, source, "cut", str(error))
+                    except Exception as close_error:
+                        self.log(f"live: could not close {source} recovery pull ({close_error})")
+                break
             self.log(f"live: recovered trades from {pending.name}")
+
+    def _quarantine(self, pending, error):
+        target = pending.with_suffix(f".bad-{time.time_ns()}")
+        try:
+            pending.rename(target)
+        except OSError as failure:
+            self.log(f"live: could not quarantine {pending.name} ({error}): {failure}")
+        else:
+            self.log(f"live: quarantined {pending.name} as {target.name} ({error})")
 
     def settle_cache(self, store) -> None:
         """At the start: what an earlier recorder left in the fetch cache (a crash in the middle of a minute) closed
@@ -870,8 +916,11 @@ class Recorder:
         boats = pubs = None
         with Store(self.db_path, ticks=True) as store:
             self.settle_cache(store)
-            self._recover_pending(store)
             try:
+                try:
+                    self._recover_pending(store)
+                except OSError as error:
+                    self.log(f"live: pending directory unavailable ({error})")
                 for stream in self.streams:
                     threads[stream.source] = self._start_stream(stream)
                 restarts = {s.source: {"wait": RESTART_SECONDS, "at": None, "started": time.monotonic()} for s in self.streams}

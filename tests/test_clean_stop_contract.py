@@ -267,6 +267,7 @@ def test_stale_cleanup_does_not_erase_reused_pid():
 @pytest.mark.parametrize("contents", ["", "{", '{"rows":[{}]}', '{"rows":[null]}'])
 def test_bad_ledger_allows_open_and_resume_but_vetoes_force(tmp_path, monkeypatch, contents):
     child = Mock(pid=73)
+    raw_kill = child.kill
     job = Mock(kill_on_close=False)
     table = life.FakeTable([life.Proc(73, 1, "app", "", 4), life.Proc(os.getpid(), 1, "app", "", 5)])
     ledger = life.Ledger(tmp_path / "bad", table)
@@ -279,7 +280,7 @@ def test_bad_ledger_allows_open_and_resume_but_vetoes_force(tmp_path, monkeypatc
         assert life.open_database(lambda path: path, "file.db") == "file.db"
         life.spawn(["derive"], "charts", "derive", tied=True, job=job, popen=Mock(return_value=child))
     job.resume.assert_called_once_with(child)
-    assert life.mine("charts")[0].holds_data and not child.kill.called
+    assert life.mine("charts")[0].holds_data and not raw_kill.called
     assert ledger.rows() == [] and "unreadable" in ledger.error
     for pid in (73, os.getpid(), 74):
         table.rows[pid] = life.Proc(pid, 1, "app", "", 4)
@@ -377,8 +378,9 @@ def test_secure_retries_failed_close_after_listener_returns():
     hillock.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("registered", [False, True])
-def test_timed_close_protects_writes_and_reports_survivors(monkeypatch, registered, caplog):
+@pytest.mark.parametrize("registered,writer", [(False, False), (False, True), (True, False)])
+def test_timed_close_protects_writes_and_reports_survivors(monkeypatch, registered, writer, caplog):
+    monkeypatch.setattr(life, "claims_held", lambda: [])
     monkeypatch.setattr(life, "_registered", None)
     monkeypatch.setattr(life, "_holder_pid", None)
     if registered:
@@ -397,7 +399,7 @@ def test_timed_close_protects_writes_and_reports_survivors(monkeypatch, register
             entered.set()
         gate.wait(3)
 
-    obj = NS(close=close)
+    obj = NS(close=close, holds_data=writer)
     try:
         one = life.deliver(obj, life.Signal.TERM, life.deadline_in(0), within=True)
         many = life.deliver_all([("a", obj)], life.Signal.TERM, life.deadline_in(0), grace=0)
@@ -410,7 +412,7 @@ def test_timed_close_protects_writes_and_reports_survivors(monkeypatch, register
         gate.set()
         for thread in workers:
             thread.join(1)
-    assert len(workers) == 2 and not any(t.daemon for t in workers)
+    assert len(workers) == 2 and all(t.daemon == (not registered and not writer) for t in workers)
 
 
 def test_failed_final_flush_keeps_recovery_copy(tmp_path, monkeypatch):
@@ -547,10 +549,14 @@ def test_future_writers_never_tied(monkeypatch, owner):
 @pytest.mark.parametrize("safe", [True, False])
 def test_breakaway_retry_checks_suspended_membership(monkeypatch, safe):
     monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setattr(life, "_outside_jobs", lambda child: safe)
+    def membership(handle, job, inside):
+        inside._obj.value = int(not safe)
+        return 1
+
+    monkeypatch.setattr(life, "_kernel32", lambda: NS(IsProcessInJob=membership))
     monkeypatch.setattr(life, "_MINE", {})
     monkeypatch.setattr(proc, "started", lambda pid: 4)
-    job, child = Mock(kill_on_close=False), Mock(pid=77)
+    job, child = Mock(kill_on_close=False), Mock(pid=77, _handle=55)
     launch = Mock(side_effect=[PermissionError(), child])
 
     def start():
@@ -595,17 +601,18 @@ def test_legacy_term_race_requires_confirmed_exit(state):
 
 def test_pending_replay_keeps_failed_copy_and_skips_other_store(tmp_path):
     recorder = live.Recorder(tmp_path / "db", coins=(), sources=(), log=lambda msg: None)
-    recorder._accept("feed", "A", {"id": 1})
+    trade = {"sip_timestamp": 1, "price": 2, "size": 1, "id": 1}
+    recorder._accept("feed", "A", trade)
     pending = recorder._save_pending()
     other = tmp_path / "pending-trades-db-other-123.json"
     other.write_text("invalid")
-    new = live.Recorder(tmp_path / "db", coins=(), sources=(), log=lambda msg: None)
+    messages = []
+    new = live.Recorder(tmp_path / "db", coins=(), sources=(), log=messages.append)
     new._store = Mock(side_effect=[OSError("busy"), 1])
-    with pytest.raises(OSError):
-        new._recover_pending(None)
-    assert pending.exists()
     new._recover_pending(None)
-    assert new._store.call_args.args[1:4] == ({("feed", "A"): [{"id": 1}]}, {}, {})
+    assert pending.exists() and "busy" in messages[-1]
+    new._recover_pending(None)
+    assert new._store.call_args.args[1:4] == ({("feed", "A"): [trade]}, {}, {})
     assert not pending.exists() and other.exists()
 
 
@@ -653,3 +660,105 @@ def test_refused_flush_preserves_admitted_trades_and_coverage(tmp_path, monkeypa
         rec.flush(None)
     assert rec._buffer["feed", "A"] == trades and rec._pending == len(trades)
     assert rec._since == {"feed": 10}
+
+
+def test_linux_double_failure_keeps_running_holder(monkeypatch, tmp_path, caplog):
+    table = life.FakeTable([life.Proc(72, 1, "agent", "", 9)], ignores={72})
+    ledger = life.Ledger(tmp_path / "ledger", table)
+    monkeypatch.setattr(ledger, "add", Mock(side_effect=OSError("full")))
+    monkeypatch.setattr(ledger, "_veto", lambda pid: tmp_path)
+    monkeypatch.setattr(life, "_MINE", {})
+    monkeypatch.setattr(proc, "started", table.started)
+    child = Mock(pid=72)
+    raw = child.kill
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", "posix")
+        launched = life.spawn(["worker"], "app", "host", holds_data=True, ledger=ledger,
+                              popen=Mock(return_value=child))
+    assert launched is child and "cannot mark holder" in caplog.text
+    assert life.mine("app")[0].holds_data
+    life.end_owned("app", life.Signal.TERM, 0, table=table, killer=table, ledger=ledger)
+    assert table.sent == [(72, "SHUTDOWN")] and life.mine("app")
+    life.end_trees([table.rows[72]], life.Signal.KILL, 0, rows=[], table=table, killer=table,
+                   ledger=life.MemoryLedger(table))
+    assert table.sent == [(72, "SHUTDOWN")]
+    raw.assert_not_called()
+
+
+def test_foreign_current_marker_reclaimed_under_os_lock(tmp_path):
+    clock = life.FakeClock()
+    table = life.FakeTable([life.Proc(74, 1, "app", "", 4)])
+    marker = tmp_path / "ledger.lock"
+    marker.write_text("74 4 888-12345678")
+    ledger = life.Ledger(tmp_path / "ledger", table, clock, clock.sleep)
+    ledger.register_holder(74, 4)
+    assert ledger.rows()[0].holds_data and clock() == 1000 and not marker.exists()
+
+
+@pytest.mark.parametrize("owner", ["platform", "integrator"])
+def test_confined_helper_stays_tied(monkeypatch, owner):
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(life, "_MINE", {})
+    monkeypatch.setattr(proc, "started", lambda pid: 4)
+    child = Mock(pid=71)
+    job = Mock(kill_on_close=True)
+    job.tie.return_value = "job"
+
+    def launch(args, creationflags, **kwargs):
+        if creationflags & life.CREATE_BREAKAWAY_FROM_JOB:
+            raise PermissionError("confining job")
+        assert creationflags & life.CREATE_SUSPENDED
+        return child
+
+    assert life.spawn(["tool"], owner, "helper", job=job, popen=launch, ledger=life.MemoryLedger()) is child
+    job.tie.assert_called_once_with(child)
+    job.resume.assert_called_once_with(child)
+    assert not life.mine(owner)[0].holds_data
+
+
+@pytest.mark.parametrize("command", [["audit", "run"], ["sync", "--extras-only"]])
+def test_integrator_writer_handle_refuses_force(monkeypatch, command, caplog):
+    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(life, "_MINE", {})
+    monkeypatch.setattr(proc, "started", lambda pid: 4)
+    child = Mock(pid=71)
+    kill, terminate = child.kill, child.terminate
+    launch = Mock(return_value=child)
+    handle = life.spawn(command, "integrator", "fetch", job=Mock(kill_on_close=False),
+                        popen=launch, ledger=life.MemoryLedger())
+    assert launch.call_args.kwargs["creationflags"] & life.CREATE_BREAKAWAY_FROM_JOB
+    assert life.mine()[0].holds_data
+    assert life.row_holds_data(life.Row(71, 4, "integrator", 1, 1, "fetch", command=command))
+    handle.kill()
+    handle.terminate()
+    kill.assert_not_called()
+    terminate.assert_not_called()
+    assert "refusing to force" in caplog.text
+
+def test_exit_joins_initial_nonwriter_after_first_open(monkeypatch):
+    monkeypatch.setattr(life, "_detach_closes", False)
+    monkeypatch.setattr(life, "_holder_pid", None)
+    monkeypatch.setattr(life, "_registered", None)
+    monkeypatch.setattr(life, "claims_held", lambda: [])
+    worker = life._CloseWorker("late-open", lambda: None, NS())
+    assert worker.daemon
+    worker.join = Mock()
+    monkeypatch.setattr(threading, "enumerate", lambda: [worker])
+    ledger = life.MemoryLedger(life.FakeTable([life.Proc(os.getpid(), 1, "app", "", 5)]))
+    with life.standins(ledger=ledger):
+        life.register_data_holder()
+    life._shutdown_closes()
+    worker.join.assert_called_with()
+
+def test_first_open_cannot_race_past_exit_join(monkeypatch):
+    monkeypatch.setattr(life, "_detach_closes", False)
+    monkeypatch.setattr(life, "_holder_pid", None)
+    monkeypatch.setattr(life, "claims_held", lambda: [])
+    worker = life._CloseWorker("late", lambda: None, NS())
+    life._shutdown_closes()
+    driver = Mock()
+    with life.standins(ledger=life.MemoryLedger()):
+        monkeypatch.setattr(threading, "current_thread", lambda: worker)
+        with pytest.raises(RuntimeError, match="exit join"):
+            life.open_database(driver, "store.db")
+    driver.assert_not_called()
