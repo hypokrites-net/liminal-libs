@@ -551,7 +551,11 @@ class DockerRuntime(Runtime):
         self.run("start", container, timeout=CHANGE_S)
 
     def stop(self, container: str, seconds: int) -> None:
-        self.run("stop", "-t", str(int(seconds)), container, timeout=float(seconds) + CHANGE_S)
+        # The daemon waits indefinitely. Only its client has a deadline.
+        self.run("stop", "--signal", "TERM", "-t", "-1", container, timeout=float(seconds))
+        state = self.state(container)
+        if not state or state.get("state") not in ("exited", "created", "dead"):
+            raise DockerFailed(f"{container} left: stop not confirmed")
 
     def rename(self, container: str, new: str) -> None:
         self.run("rename", container, new, timeout=CHANGE_S)

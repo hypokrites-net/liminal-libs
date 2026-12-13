@@ -37,6 +37,8 @@ LIMINAL_LINK=loopback sends every file through it, so a whole suite can be run o
 """
 from __future__ import annotations
 
+from ..lifecycle import open_database
+
 import atexit
 import io
 import itertools
@@ -235,11 +237,11 @@ class _Worker(threading.Thread):
             raise mounts.NotHere(f"{self.path}: there is no such database, and one is made by the system that holds "
                                  "the files (the suite started there), not for another through the link")
         if read_only or must_exist:  # (mode=rw: opened for reading and writing, never made)
-            conn = sqlite3.connect(f"{Path(self.path).resolve().as_uri()}?mode={'ro' if read_only else 'rw'}", uri=True, **args)
+            conn = open_database(sqlite3.connect, f"{Path(self.path).resolve().as_uri()}?mode={'ro' if read_only else 'rw'}", uri=True, **args)
         elif self.server.access is not None:  # (as plain, by its address: a file it attaches may be shared for
-            conn = sqlite3.connect(Path(self.path).resolve().as_uri(), uri=True, **args)  # reading alone, named so too)
+            conn = open_database(sqlite3.connect, Path(self.path).resolve().as_uri(), uri=True, **args)  # reading alone, named so too)
         else:
-            conn = sqlite3.connect(self.path, **args)
+            conn = open_database(sqlite3.connect, self.path, **args)
         conn.set_authorizer(self._authorize)
         return conn
 
@@ -1154,8 +1156,8 @@ def connect(database, timeout: float = 5.0, isolation_level=_DEFAULT, check_same
         if isolation_level is not _DEFAULT:
             args["isolation_level"] = isolation_level
         if read_only and path not in (":memory:", ""):
-            return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, **args)
-        return sqlite3.connect(path, **args)
+            return open_database(sqlite3.connect, Path(path).resolve().as_uri() + "?mode=ro", uri=True, **args)
+        return open_database(sqlite3.connect, path, **args)
     args = {"timeout": timeout}
     if isolation_level is not _DEFAULT:
         args["isolation_level"] = isolation_level
@@ -1164,7 +1166,7 @@ def connect(database, timeout: float = 5.0, isolation_level=_DEFAULT, check_same
         args["read_only"] = True  # a process that reads only (LIMINAL_READONLY) cannot write another system's file
     elif foreign:
         args["must_exist"] = True  # nor is a file made there from here: a database is made by the system that holds it
-    return link.open(path, **args)
+    return open_database(link.open, path, **args)
 
 
 def _close_links() -> None:

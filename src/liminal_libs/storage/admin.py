@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..lifecycle import open_database
+
 import os
 import shutil
 import sqlite3
@@ -93,7 +95,7 @@ def _in_use(path: Path) -> bool:
 
 
 def _objects(path: Path) -> list[tuple]:
-    with closing(sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_S)) as conn:
+    with closing(open_database(sqlite3.connect, str(path), timeout=BUSY_TIMEOUT_S)) as conn:
         return sorted(conn.execute("SELECT type, name FROM sqlite_master"))
 
 
@@ -122,7 +124,7 @@ def compact_file(path: Path | str, swap: bool = False, log=CURRENT) -> Path | No
         log(f"compact {path.name}: open in another process (stop the chart app, the sync and the live recorder "
             "first): nothing done")
         return None
-    with closing(sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_S)) as conn:
+    with closing(open_database(sqlite3.connect, str(path), timeout=BUSY_TIMEOUT_S)) as conn:
         page, pages, unused = (conn.execute(f"PRAGMA {p}").fetchone()[0] for p in
                                ("page_size", "page_count", "freelist_count"))
         live = page * (pages - unused)
@@ -253,7 +255,7 @@ class AdminStore:
             if _vacuum(path, conn, schema, log):
                 done.append(str(path) if path is not None else ":memory:")
         for f in self._dataset_files():
-            with closing(sqlite3.connect(str(f), timeout=BUSY_TIMEOUT_S)) as conn:
+            with closing(open_database(sqlite3.connect, str(f), timeout=BUSY_TIMEOUT_S)) as conn:
                 if _vacuum(f, conn, "main", log):
                     done.append(str(f))
         return done
@@ -263,19 +265,19 @@ class AdminStore:
         files to `datasets_backup_dir(dest)`; with `ticks`, the feeds' tick files too (they can be
         hundreds of GB, so they are not copied by default)."""
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(str(dest))) as target:
+        with closing(open_database(sqlite3.connect, str(dest))) as target:
             self.conn.backup(target)
         for f in self._dataset_files():
             datasets_backup_dir(dest).mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(str(f))) as src, closing(
-                    sqlite3.connect(str(datasets_backup_dir(dest) / f.name))) as target:
+            with closing(open_database(sqlite3.connect, str(f))) as src, closing(
+                    open_database(sqlite3.connect, str(datasets_backup_dir(dest) / f.name))) as target:
                 src.backup(target)
         folder = feeds_backup_dir(dest)
         for feed in self._open_feeds():
             folder.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(str(folder / f"{feed.name}.db"))) as target:
+            with closing(open_database(sqlite3.connect, str(folder / f"{feed.name}.db"))) as target:
                 feed.conn.backup(target)
             if ticks and feed.has_ticks():
-                with closing(sqlite3.connect(str(folder / f"{feed.name}-ticks.db"))) as target:
+                with closing(open_database(sqlite3.connect, str(folder / f"{feed.name}-ticks.db"))) as target:
                     feed.conn.backup(target, name="ticks")
         return dest

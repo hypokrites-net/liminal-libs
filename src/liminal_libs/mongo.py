@@ -10,6 +10,8 @@ liminal mongo stop` ends it cleanly (the server's own shutdown).
 """
 from __future__ import annotations
 
+from .lifecycle import open_database
+
 import os
 import subprocess
 import threading
@@ -78,7 +80,7 @@ def client(timeout_ms: int = 2000):
     with _lock:
         c = _clients.get(port())
         if c is None:
-            c = _clients[port()] = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms,
+            c = _clients[port()] = open_database(MongoClient, HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms,
                                                directConnection=True, appname="liminal")
         return c
 
@@ -94,7 +96,7 @@ def running(timeout_ms: int = 500) -> bool:
         from pymongo.errors import PyMongoError
     except ImportError:
         return False
-    c = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms, directConnection=True)
+    c = open_database(MongoClient, HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms, directConnection=True)
     try:
         c.admin.command("ping")
         return True
@@ -124,7 +126,7 @@ def args(data_dir: Path) -> list[str]:
 def _spawn(argv: list[str]) -> int:
     """Start mongod detached, without a window, outliving this process. Returns its id. Written in the process ledger
     (1.86.0, lifecycle.spawn: owner host:mongo, kind mongod), so liminal-stop finds it when its keeper is gone; not tied
-    to its starter (a keeper that ends hands it to the next, which adopts it). 1.88.4: written as holding data, so it
+    to its starter (a later keeper cannot claim it). 1.88.4: written as holding data, so it
     is never forced and never in a job that ends it with its starter (lifecycle.spawn's holds_data)."""
     from . import lifecycle
 
@@ -250,25 +252,29 @@ GONE_GRACE_S = 10.0  # ... and for at least this long
 
 def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, answers=None, ender=None,
          alive=None, started_of=None, clock=time.monotonic, every: float | None = None) -> None:
-    """The keeper's work: the server started (or the one running adopted: an orphan a keeper before left is never
-    started twice), kept until the clients are gone (`stop`) or it is gone (`mongo stop` by hand), then shut down
-    cleanly (stop), whether it started it or adopted it. 1.87.0 (the failed-tasks log, 2026-11-23: at 100% CPU one
-    ping of 500 ms failed, the keeper ended, and mongod ran three hours with no keeper): the server is taken for gone
-    only once GONE_PINGS pings in a row have failed over GONE_GRACE_S, and only when the process it started (its id
-    and start time held) is gone too. The stand-ins (starter, answers, ender, alive, started_of, clock) are a test's.
-    1.88.4: its end shuts the server down as `stop` does (its own shutdown, then a wait for its process to exit, never
-    a kill), and says so when it is still running."""
+    """Monitor availability. Only the keeper that launched a verified server may end it."""
     from . import proc
 
     starter, answers = starter or start, answers or running
-    ender = ender or (lambda: globals()["stop"](log=log))
+
     alive, started_of = alive or proc.pid_alive, started_of or proc.started
     # read when it runs, as before 1.87.0 (1.88.1): a default of KEEP_SECONDS was fixed at import, and the module's
     # KEEP_SECONDS set afterwards (the charts' keeper test sets it to 0.05) was no longer heard
     every = KEEP_SECONDS if every is None else every
     pid = starter(data_dir)
     born = started_of(pid) if pid else None
-    log(f"host mongo: server {'started' if pid else 'running already: adopted'} on {HOST}:{port()}")
+    log(f"host mongo: {'started' if pid else 'observing unowned server'} on {HOST}:{port()}")
+    if ender is None:
+        from . import lifecycle
+
+        launched = next((r for r in lifecycle.mine("host:mongo") if r.pid == pid and r.started == born
+                         and r.kind == "mongod"), None)
+
+        def ender():
+            if launched is None or not launched.command:
+                return False
+            expected = (Path(launched.command[0]), data_dir / MONGO, born)
+            return globals()["stop"](log=log, shutdown=lambda: _asked_down(port(), pid, expected)[1])
 
     def ours_alive() -> bool:
         return bool(pid) and born is not None and alive(pid) and started_of(pid) == born
@@ -287,7 +293,7 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
                 return
     finally:
         try:
-            if ender() is False and answers():  # its own shutdown, then a wait for its process: never a kill
+            if ours_alive() and ender() is False and answers():  # its own shutdown, then a wait for its process: never a kill
                 log("host mongo: the server is still running after its shutdown: left running, not killed")
         except Exception as e:  # noqa: BLE001 - said; the keeper ends all the same
             log(f"host mongo: the server did not shut down cleanly: {type(e).__name__}: {e}")
@@ -352,7 +358,7 @@ def _shutdown(on_port: int | None = None, pid: int | None = None) -> int | None:
     return _asked_down(on_port, pid)[1]
 
 
-def _asked_down(on_port: int | None = None, pid: int | None = None) -> tuple[bool, int | None]:
+def _asked_down(on_port: int | None = None, pid: int | None = None, expected=None) -> tuple[bool, int | None]:
     """_shutdown's ask: (whether the shutdown command reached a server, its process id as it said it or None). 1.110.0
     (item 14): a server that never answered (ServerSelectionTimeoutError) is told apart from one that closed the
     connection as it went (AutoReconnect, ConnectionFailure: asked)."""
@@ -361,7 +367,7 @@ def _asked_down(on_port: int | None = None, pid: int | None = None) -> tuple[boo
     from pymongo import MongoClient
 
     on_port = port() if on_port is None else on_port
-    c = MongoClient(HOST, on_port, serverSelectionTimeoutMS=2000, directConnection=True)
+    c = open_database(MongoClient, HOST, on_port, serverSelectionTimeoutMS=2000, directConnection=True)
     said, sent, answers = None, False, True
     try:
         try:
@@ -372,6 +378,16 @@ def _asked_down(on_port: int | None = None, pid: int | None = None) -> tuple[boo
             said = None
         if pid is not None and said != pid:
             return False, None  # another server answers there (or none): not this process's to shut down
+        if expected is not None:
+            from . import proc
+
+            executable, folder, born = expected
+            opts = c.admin.command("getCmdLineOpts")
+            argv = opts.get("argv") or []
+            dbpath = opts.get("parsed", {}).get("storage", {}).get("dbPath")
+            if (not argv or not dbpath or Path(argv[0]).resolve() != executable.resolve()
+                    or Path(dbpath).resolve() != folder.resolve() or proc.started(pid) != born):
+                return False, None
         if answers:
             c.admin.command("shutdown")
             sent = True

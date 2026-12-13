@@ -25,8 +25,7 @@ The machine-wide command is liminal_libs.stop (`liminal-signal`, `liminal-stop`)
 1.88.4 (the user, 2026-11-24: "all shutdowns need to be clean"): nothing is forced by default. A TERM that is not heeded
 in its time is reported ("left"), never followed by a KILL; a KILL is sent only on the explicit paths, and never to a
 data holder (`holds_data`: mongod, the MongoDB host, a ledger row written with `holds_data=True`), which is asked to
-end in its own clean way instead (mongod: MongoDB's `shutdown` command) and reported when it has not ended. Only a
-process named by its id (liminal-stop --pid N --kill: `end_trees(force=)`) may be forced while it holds data.
+end in its own clean way instead (mongod: MongoDB's `shutdown` command) and reported when it has not ended.
 """
 from __future__ import annotations
 
@@ -40,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Protocol, runtime_checkable
@@ -51,16 +51,15 @@ ON_DEMAND = "on_demand"  # a plugin that runs while a client holds it, and ends 
 SERVICE = "service"  # a plugin that goes on by itself (a daemon): named, not yet allowed
 MODES = (ON_DEMAND, SERVICE)
 SERVICE_REFUSED = "service mode is not yet allowed: on demand only"
-TERM_TIMEOUT_S = 10.0  # what TERM is given before what is left is killed
+TERM_TIMEOUT_S = 10.0  # grace before reporting a survivor
 START_DEADLINE_S = 10.0  # a plugin's start is given this long (its START_DEADLINE_S), then its tree is ended
-STOP_DEADLINE_S = 15.0  # a plugin's TERM is given this long (its STOP_DEADLINE_S), then KILL
+STOP_DEADLINE_S = 15.0  # how long a plugin has before it is reported late
 PROOF_HEADER = "X-Liminal-Proof"  # a signal's or an ask's proof of this user's key, to an app that is no node yet
 PROOF_WORDS = b"liminal-signal 1"
 STEP_S = 0.1  # between two looks at processes that are ending
 LEDGER_VAR = "LIMINAL_PROCESS_LEDGER"  # the ledger's file, named outright (a test's)
 LOCK_WAIT_S = 2.0  # the ledger's lock file is waited for this long, then taken as left by a process that ended
-# 1.109.0: a lock file naming its holder is taken only once that process is gone, or once it has held it this long
-# (a hold is one read and one write of a small file: two minutes is a holder that will not let go)
+# Retained for compatibility. A live writer never loses ownership on a timer.
 LOCK_HELD_MOST_S = 120.0
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 JOB_KILL_ON_CLOSE = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -164,7 +163,7 @@ def left(deadline: float, clock: Callable[[], float] | None = None) -> float:
 
 
 def stop_deadline(obj) -> float:
-    """What TERM gives an object before KILL: its STOP_DEADLINE_S (a plugin's, the contract's 15 s by default)."""
+    """How long to wait for an object before reporting it late: its STOP_DEADLINE_S (a plugin's, the contract's 15 s by default)."""
     try:
         value = float(getattr(obj, "STOP_DEADLINE_S", STOP_DEADLINE_S))
     except (TypeError, ValueError):
@@ -186,12 +185,11 @@ def _told(obj, sig: Signal, deadline: float, sender) -> str:
     if callable(told):
         told(sig, deadline, sender=sender)
         return "signalled"
-    if sig is Signal.TERM:
-        for how, attr in (("stopped", "app_stopping"), ("closed", "close")):
-            fn = getattr(obj, attr, None)
-            if callable(fn):
-                fn()
-                return how
+    for how, attr in (("stopped", "app_stopping"), ("closed", "close")):
+        fn = getattr(obj, attr, None)
+        if callable(fn):
+            fn()
+            return how
     return "nothing"
 
 
@@ -218,7 +216,7 @@ def deliver(obj, sig: Signal, deadline: float, sender=None, name: str = "", with
     if within:
         # what it is given, read before it starts: a stand-in clock its own end moves would otherwise leave it none
         given = left(deadline, clock)
-        worker = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=True)
+        worker = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=False)
         worker.start()
         worker.join(given)
         if worker.is_alive():
@@ -260,7 +258,7 @@ def deliver_all(items, sig: Signal, deadline: float, sender=None, grace: float =
         def run(name=name, obj=obj) -> None:
             box[name] = deliver(obj, sig, deadline, sender=sender, name=name)
 
-        t = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=True)
+        t = threading.Thread(target=run, name=f"liminal-signal-{name}", daemon=False)
         t.start()
         threads.append((name, t))
     for _, t in threads:
@@ -370,27 +368,11 @@ class OsKiller:
             from . import mongo
 
             return mongo.ask_shutdown(mongo.port_of(p.cmdline), pid=p.pid)
-        return self.send(p.pid, Signal.TERM, group=True)
+        return self.send(p.pid, Signal.TERM, group=False)
 
     def end_job(self, name: str) -> bool:
-        """Everything in the named job ended at once (Windows: OpenJobObjectW, TerminateJobObject). Whether it was."""
-        if os.name != "nt" or not name:
-            return False
-        try:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenJobObjectW.restype = ctypes.c_void_p
-            k32.OpenJobObjectW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
-            k32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            k32.CloseHandle.argtypes = [ctypes.c_void_p]
-            job = k32.OpenJobObjectW(0x0008, 0, name)  # JOB_OBJECT_TERMINATE
-            if not job:
-                return False
-            try:
-                return bool(k32.TerminateJobObject(job, 1))
-            finally:
-                k32.CloseHandle(job)
-        except (AttributeError, OSError):
-            return False
+        """A job name alone cannot prove every member is safe to force."""
+        return False
 
     def send(self, pid: int, sig: Signal, group: bool = False) -> bool:
         if os.name == "nt":
@@ -408,7 +390,7 @@ class OsKiller:
                 return False
         number = _signals.SIGTERM if sig is Signal.TERM else getattr(_signals, "SIGKILL", _signals.SIGTERM)
         try:
-            if group and getattr(os, "getpgid", None) is not None and os.getpgid(pid) == pid:
+            if sig is Signal.TERM and group and getattr(os, "getpgid", None) is not None and os.getpgid(pid) == pid:
                 os.killpg(pid, number)
             else:
                 os.kill(pid, number)
@@ -484,7 +466,7 @@ def row_holds_data(row) -> bool:
 
 def holds_data(p: Proc, rows: Iterable = ()) -> bool:
     """Whether a process holds data (1.88.4): mongod by what it runs, or one whose ledger row (of `rows`, by its id and
-    start time) says it does. Such a process is never forced by end_trees unless named in its `force`."""
+    start time) says it does. Such a process is never forced by end_trees."""
     if is_mongod(p):
         return True
     return any(r.pid == p.pid and r.started == p.started and row_holds_data(r) for r in rows or ())
@@ -508,7 +490,7 @@ def _rows_known(rows) -> list:
 def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_S, *, table=None, killer=None,
               clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
               protect: Iterable[int] = (), rows: Iterable | None = None, escalate: bool = False,
-              force: Iterable[int] = ()) -> list[dict]:
+              force: Iterable[int] = (), ledger: Ledger | None = None) -> list[dict]:
     """Each of `roots` ended with everything it started (its descendants in `table`), deepest first. Before each
     signal the process is looked at again: one gone, or whose start time is another's (its id given again), is left.
     `protect`: ids never signalled (the caller and its parents).
@@ -518,12 +500,15 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
     `escalate` (liminal-stop --kill) sends TERM first and KILL once `timeout` is up to what holds no data. A data holder
     (holds_data, by `rows`: the ledger's, else this process's own) is never sent KILL: it is asked to end in its own
     clean way (the killer's `shutdown`: mongod's shutdown command), given `timeout`, and reported when it has not
-    ended, unless its id is in `force` (named outright: --pid N --kill). Returns, for each process: {"pid", "how":
+    ended, even when explicitly named. Returns, for each process: {"pid", "how":
     terminated | killed | gone | left, "why", "holdsData", "asked" (the seconds it was given)}."""
     table, killer, clock, sleep = _table(table), _killer(killer), _clock(clock), _sleep(sleep)
     sig = Signal.of(sig)
-    protect, force = set(protect), set(force)
+    protect = set(protect)
     known = _rows_known(rows)
+    registry = ledger or (_ledger() if isinstance(table, OsTable) else _STANDINS.get("ledger"))
+    if registry is not None:
+        known.extend(registry.rows())
     listed = table.list()
     targets: dict[int, Proc] = {}
     for root in roots:
@@ -531,7 +516,6 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
             if p.pid not in protect and p.pid not in targets:
                 targets[p.pid] = p
     holders = {pid for pid, p in targets.items() if holds_data(p, known)}
-    forceable = (lambda p: p.pid in force or p.pid not in holders)
     shutdown = getattr(killer, "shutdown", None)
     out: dict[int, dict] = {}
     began = clock()
@@ -541,15 +525,21 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
                       "asked": round(max(clock() - began, 0.0), 1)}
 
     def kill(p: Proc) -> None:
-        if not _same(table, p):
-            said(p, "gone", "it had ended (or its id is another's now)")
-            return
-        sent = killer.send(p.pid, Signal.KILL, group=True)
+        # Serialize the last identity check and force request with first-open registration.
+        with registry._held() if registry is not None else nullcontext():
+            if not _same(table, p):
+                said(p, "gone", "it had ended (or its id is another's now)")
+                return
+            if registry is not None and holds_data(p, registry._read()):
+                holders.add(p.pid)
+                said(p, "left", "registered as holding data during shutdown")
+                return
+            sent = killer.send(p.pid, Signal.KILL, group=False)
         said(p, "killed" if sent else "left", "" if sent else "the system refused to end it (another user's, or elevated)")
 
     if sig is Signal.KILL:  # what holds no data ended at once, before the holders are asked and waited for
         for p in targets.values():
-            if forceable(p):
+            if p.pid not in holders:
                 kill(p)
     asked: list[Proc] = []
     for p in targets.values():
@@ -561,7 +551,7 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
         if p.pid in holders and callable(shutdown):
             shutdown(p)  # its own clean end (mongod: its shutdown command)
         else:
-            killer.send(p.pid, Signal.TERM, group=True)
+            killer.send(p.pid, Signal.TERM, group=False)
         asked.append(p)
     end = clock() + max(timeout, 0.0)
     while clock() < end and any(p.pid not in out and _same(table, p) for p in asked):
@@ -572,7 +562,7 @@ def end_trees(roots: Iterable[Proc], sig: Signal, timeout: float = TERM_TIMEOUT_
     for p in asked:
         if p.pid in out:
             continue
-        if (sig is Signal.KILL or escalate) and forceable(p):
+        if (sig is Signal.KILL or escalate) and p.pid not in holders:
             kill(p)
         elif p.pid in holders:
             said(p, "left", "it holds data: asked to end cleanly (its own shutdown), never forced; still running")
@@ -651,14 +641,13 @@ class Ledger:
     def _read(self) -> list[Row]:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return []
         rows = []
-        for d in data.get("rows", []) if isinstance(data, dict) else []:
-            try:
-                rows.append(Row(**{k: d[k] for k in Row.__dataclass_fields__ if k in d}))
-            except TypeError:
-                continue
+        if not isinstance(data, dict) or not isinstance(data.get("rows"), list):
+            raise ValueError("invalid process ledger")
+        for d in data["rows"]:
+            rows.append(Row(**{k: d[k] for k in Row.__dataclass_fields__ if k in d}))
         return rows
 
     def _write(self, rows: list[Row]) -> None:
@@ -668,65 +657,32 @@ class Ledger:
         tmp.write_text(json.dumps({"rows": [asdict(r) for r in rows]}, indent=1), encoding="utf-8")
         os.replace(tmp, path)
 
+    @contextmanager
     def _held(self):
-        """The ledger held: this process's threads one at a time (a thread lock), and processes one at a time (a lock
-        file beside it, naming its holder: its process id and start time, and a mark of this hold). 1.109.0 (item 14):
-        whatever fails while the hold is taken (the folder cannot be made, the data folder cannot be said) lets the
-        thread lock go, where until then every later spawn and end_owned of the process waited on it for good; a lock
-        file is taken from its holder only once that process is gone (one whose holder it does not name, an older
-        library's, once it has stayed LOCK_WAIT_S), not after LOCK_WAIT_S while its holder still works under load;
-        and a hold ends by removing its own lock file only, never one another process took meanwhile."""
-        ledger = self
-
-        class Held:
-            lock: Path | None = None
-            mark = ""
-
-            def __enter__(self):
-                ledger._lock.acquire()
+        """Hold the OS lock through read, modify and replace. Respect older writers' markers."""
+        with self._lock, _proc.exclusive(self.path, self._sleep):
+            lock = self.path.with_name(self.path.name + ".lock")
+            me = os.getpid()
+            mark = f"{me} {self.table.started(me)} {threading.get_ident()}-{time.time_ns()}"
+            seen, since = None, self._clock()
+            while True:
                 try:
-                    return self._take()
-                except BaseException:
-                    ledger._lock.release()
-                    raise
-
-            def _take(self):
-                path = ledger.path
-                self.lock = path.with_name(path.name + ".lock")
-                self.lock.parent.mkdir(parents=True, exist_ok=True)
-                me = os.getpid()
-                self.mark = f"{me} {ledger.table.started(me)} {threading.get_ident()}-{time.time_ns()}"
-                seen, since = None, ledger._clock()
-                while True:
-                    try:
-                        fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                    except FileExistsError:
-                        said = _said(self.lock)
-                        if said != seen:  # another holder, or its words just written: its wait starts again
-                            seen, since = said, ledger._clock()
-                        if ledger._holder_gone(said, ledger._clock() - since):
-                            _unlink_if(self.lock, said)
-                            continue
-                        ledger._sleep(0.02)
-                        continue
-                    except OSError:
-                        self.lock = None  # a folder that takes no lock file: one process's writes at a time all the same
-                        return self
-                    try:
-                        os.write(fd, self.mark.encode())
-                    finally:
-                        os.close(fd)
-                    return self
-
-            def __exit__(self, *exc):
-                try:
-                    if self.lock is not None:
-                        _unlink_if(self.lock, self.mark)
-                finally:
-                    ledger._lock.release()
-                return False
-
-        return Held()
+                    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    break
+                except FileExistsError:
+                    said = _said(lock)
+                    if said != seen:
+                        seen, since = said, self._clock()
+                    if self._holder_gone(said, self._clock() - since):
+                        _unlink_if(lock, said)
+                    else:
+                        self._sleep(0.02)
+            try:
+                with os.fdopen(fd, "w") as marker:
+                    marker.write(mark)
+                yield
+            finally:
+                _unlink_if(lock, mark)
 
     def _holder_gone(self, said: str | None, waited: float) -> bool:
         """Whether the lock file's holder (its words, `said`, unchanged for `waited` seconds) is gone: the process it
@@ -738,14 +694,14 @@ class Ledger:
             started = None if parts[1] == "None" else int(parts[1])
         except (IndexError, ValueError):
             return waited > LOCK_WAIT_S
-        if waited > LOCK_HELD_MOST_S:  # a holder that runs on but never let go: no spawn waits on it for good
-            return True
         if not self.table.alive(pid):
             return True
         return started is not None and self.table.started(pid) not in (None, started)
 
     def _live(self, rows: list[Row]) -> list[Row]:
-        return [r for r in rows if r.started is not None and self.table.alive(r.pid) and self.table.started(r.pid) == r.started]
+        # A temporarily unreadable start time is insufficient evidence of PID reuse.
+        return [r for r in rows if r.started is not None and self.table.alive(r.pid)
+                and self.table.started(r.pid) in (None, r.started)]
 
     def rows(self) -> list[Row]:
         """The rows of processes still running (the others dropped from the file)."""
@@ -758,15 +714,50 @@ class Ledger:
 
     def add(self, row: Row) -> None:
         with self._held():
-            rows = [r for r in self._live(self._read()) if r.pid != row.pid]
+            live = self._live(self._read())
+            if any(r.pid == row.pid and r.started == row.started and row_holds_data(r) for r in live):
+                row.holds_data = True
+            rows = [r for r in live if r.pid != row.pid]
             self._write([*rows, row])
 
-    def forget(self, pid: int) -> None:
+    def register_holder(self, pid: int, started: int) -> None:
+        with self._held():
+            rows = self._live(self._read())
+            for row in rows:
+                if (row.pid, row.started) == (pid, started):
+                    row.holds_data = True
+                    break
+            else:
+                parent = os.getppid()
+                rows.append(Row(pid, started, "database", parent, self.table.started(parent),
+                                "database", at=time.time(), holds_data=True))
+            self._write(rows)
+
+    def forget(self, pid: int, started: int | None = None) -> None:
         with self._held():
             rows = self._read()
-            kept = [r for r in rows if r.pid != pid]
+            kept = [r for r in rows if r.pid != pid or (started is not None and r.started != started)]
             if len(kept) != len(rows):
                 self._write(kept)
+
+
+_registration_lock = threading.Lock()
+_registered = None
+
+
+def register_data_holder() -> None:
+    """Protect this process before its first database open, including after fork."""
+    global _registered
+    ledger = _ledger()
+    identity = (os.getpid(), ledger.path, _STANDINS.get("ledger"))
+    with _registration_lock:
+        if identity == _registered:
+            return
+        born = ledger.table.started(identity[0])
+        if born is None:
+            raise OSError("cannot identify the database owner")
+        ledger.register_holder(identity[0], born)
+        _registered = identity
 
 
 # -- the ties: a child ends with its owner ---------------------------------------------------------------------------
@@ -823,8 +814,7 @@ class JobTie:
     """A job object on Windows. The process's own (one, made when first needed, its handle held for this process's
     life, `kill_on_close`): every child put in it is ended by Windows when this process ends, however it ends (its last
     handle closed). Or one for a child meant to outlive its starter (`name`: Local\\liminal-job-..., written in its
-    ledger row): nothing ends it with its starter, and liminal-stop ends everything in it at once by its name
-    (OsKiller.end_job). 1.87.0 (the shutdown audit of 2026-11-24): a child is started suspended and resumed once it is in
+    ledger row): nothing ends it with its starter. liminal-stop signals verified processes individually. 1.87.0 (the shutdown audit of 2026-11-24): a child is started suspended and resumed once it is in
     the job (`can_resume`, NtResumeProcess), so what it starts at once is in it too: the venv's pythonw.exe is a
     redirector that starts the base interpreter as its child, and that child was left out. `k32`, `ntdll`: a test's."""
 
@@ -937,7 +927,7 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     end_trees), and never in a job that ends it with its owner (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE): tied or not, it
     gets a named job of its own without that limit, leaves its starter's jobs (CREATE_BREAKAWAY_FROM_JOB, where they
     allow it: noted in its row where they do not), and on Linux no PR_SET_PDEATHSIG. Its owner dying never ends it; the
-    next keeper adopts it."""
+    next keeper leaves it alone."""
     supplied = kwargs.get("env")
     kwargs["env"] = command_env(supplied)
     if kind == "host" and supplied is not None and "LIMINAL_DB" in supplied:
@@ -946,8 +936,11 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     popen = popen or subprocess.Popen
     nt = os.name == "nt"
     tie = ""
+    holds_data = holds_data or kind in DATA_KINDS or owner in DATA_OWNERS
     if holds_data:
         tied = False  # never ended with its owner: what it holds is secured by its own clean shutdown alone
+    if nt and holds_data and job is not None and job.kill_on_close:
+        raise ValueError("a database owner requires a job without kill-on-close")
     if nt:
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | NO_WINDOW
     else:
@@ -984,7 +977,7 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
         try:
             tie = holder.tie(child)
         finally:
-            if suspended and not holder.resume(child):
+            if suspended and not holds_data and not holder.resume(child):
                 try:
                     child.kill()  # never left suspended for good
                 finally:
@@ -997,6 +990,8 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
         tie = f"{tie}; {noted}" if tie else noted
     pid = getattr(child, "pid", None)
     started = _proc.started(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+    if started is None and suspended and holds_data:
+        raise OSError(f"{owner}'s {kind} pid {pid} left suspended: start time unknown")
     if started is None:  # no process to tell apart from a later one with its id (ended already, or a stand-in's)
         return child
     row = Row(pid=pid, started=started, owner=owner, owner_pid=os.getpid(),
@@ -1007,7 +1002,11 @@ def spawn(args, owner: str, kind: str, *, tied: bool = True, ledger: Ledger | No
     try:
         _ledger(ledger).add(row)
     except OSError:
-        pass  # a ledger that cannot be written: the child runs all the same, ended by its owner from memory
+        if suspended and holds_data:
+            raise OSError(f"{owner}'s {kind} pid {pid} left suspended: registration failed")
+        # A running child remains known to this owner in memory.
+    if suspended and holds_data and not holder.resume(child):
+        raise OSError(f"{owner}'s {kind} pid {pid} could not be resumed: left suspended")
     return child
 
 
@@ -1029,14 +1028,14 @@ def end_owned(owner: str | None, sig: Signal, deadline: float, *, table=None, ki
     if not rows:
         return []
     out = end_trees([r.as_proc() for r in rows], sig, left(deadline, clock), table=table, killer=killer,
-                    clock=clock, sleep=sleep, protect={os.getpid()}, rows=rows, escalate=escalate)
+                    clock=clock, sleep=sleep, protect={os.getpid()}, rows=rows, escalate=escalate, ledger=ledger)
     still = {r["pid"] for r in out if r.get("how") == "left"}
     with _MINE_LOCK:
         for r in rows:
             _MINE.pop(r.pid, None)
     for r in [r for r in rows if r.pid not in still]:
         try:
-            _ledger(ledger).forget(r.pid)
+            _ledger(ledger).forget(r.pid, r.started)
         except OSError:
             pass
     return out
@@ -1385,3 +1384,9 @@ class MemoryLedger(Ledger):
                 return False
 
         return Held()
+
+
+def open_database(connect, *args, **kwargs):
+    """Register before handing control to a database driver."""
+    register_data_holder()
+    return connect(*args, **kwargs)

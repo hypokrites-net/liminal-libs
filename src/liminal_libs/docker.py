@@ -216,14 +216,19 @@ class Docker:
         if self.container(name) is None:
             return False
         self.log(f"docker: stopping {name}")
-        self._run("stop", "-t", str(seconds), name)
+        self._run("stop", "--signal", "TERM", "-t", "-1", name, timeout=seconds)
+        found = self.container(name)
+        if found is not None and found.state not in ("exited", "created", "dead"):
+            raise DockerError(f"{name} left: stop not confirmed")
         return True
 
     def remove(self, name: str, force: bool = False) -> bool:
         if self.container(name) is None:
             return False
         self.log(f"docker: removing {name}")
-        self._run("rm", *(("-f",) if force else ()), name)
+        if force:
+            self.stop(name)
+        self._run("rm", name)
         return True
 
     def logs(self, name: str, tail: int = 100) -> str:

@@ -1341,6 +1341,19 @@ def test_an_update_backs_up_before_it_stops_and_keeps_the_previous(world, tmp_pa
     assert world.fake.containers["liminal-jenkins-ci-controller"]["image"].endswith("b" * 64)
 
 
+def test_update_stop_timeout_blocks_swap_and_restart(world):
+    world.installed()
+    world.fake.calls.clear()
+    world.wsl.asked.clear()
+    world.fake.fail["stop"] = "timeout waiting for database"
+    end = world.carry("update", spec_=W.newer())
+    assert not end["ok"] and "timeout waiting for database" in " ".join(end["lines"])
+    assert world.fake.argv_of("stop")
+    assert not world.fake.argv_of("rename") and not world.fake.argv_of("start")
+    assert not world.fake.argv_of("create")
+    assert all(action != "let_go" for action, _ in world.wsl.asked)
+
+
 def test_an_unhealthy_update_is_undone_in_order(world):
     world.installed()
     world.fake.exits_on_start["liminal-jenkins-ci-controller"] = 1

@@ -8,15 +8,15 @@ with its owner written in it (a file written whole, then linked in place: never 
 taken over only when its owner is gone (dead, or its id now belongs to another process), never
 on age alone (a process that slept through the night still holds it), and removed only by its
 owner. A lock that is empty or unreadable but only seconds old is held (one being written where
-links are not available). Two processes taking over the same dead lock at the same instant can
-still both win; that needs two crashes' worth of coincidence and a lock left behind, and is
-accepted (the live recorder checks its lock before it ends other recorders).
+links are not available). An OS lock serializes stale recovery and release.
 """
 from __future__ import annotations
 
+import errno
 import os
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .child_env import inherited
@@ -128,7 +128,39 @@ def run_holders(db_path: Path) -> dict[str | None, int]:
     return out
 
 
+@contextmanager
+def exclusive(path: Path, sleep=time.sleep):
+    """Serialize updates on a stable inode, including replacement of a stale owner file."""
+    guard = path.with_name(path.name + ".guard")
+    guard.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(guard, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if e.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                sleep(0.02)
+        yield
+    finally:
+        os.close(fd)
+
+
 def acquire(path: Path) -> bool:
+    with exclusive(path):
+        return _acquire(path)
+
+
+def _acquire(path: Path) -> bool:
     """Take a lock file, unless a live owner holds it (a gone owner's lock is taken over)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     for _ in range(2):
@@ -255,8 +287,9 @@ def ancestors(pid: int, rows: list[tuple[int, int, str]]) -> set[int]:
 def release(path: Path) -> None:
     """Remove a lock file this process holds (never one another process took since)."""
     try:
-        if owns(path):
-            path.unlink()
+        with exclusive(path):
+            if owns(path):
+                path.unlink()
     except OSError:
         pass
 

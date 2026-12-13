@@ -97,7 +97,7 @@ def test_the_driver_runs_the_docker_command_on_this_machine_or_where_a_context_s
     assert what == "made" and made.name == "liminal-mail-new-test" and made.running and runner.calls[-2][1:4] == ["run", "-d", "--name"]
     assert d.ensure(s)[1] == "running"
     assert d.ensure(Service("old-db", "mongo:9"))[1] == "started" and d.container("old-db").running
-    assert d.stop("old-db") and not d.container("old-db").running and runner.calls[-2][1:] == ["stop", "-t", "20", "old-db"]
+    assert d.stop("old-db") and not d.container("old-db").running and runner.calls[-3][1:] == ["stop", "--signal", "TERM", "-t", "-1", "old-db"]
     assert not d.stop("nothing") and d.remove("old-db") and d.container("old-db") is None and not d.remove("old-db")
     assert d.logs("liminal-mail-new-test", tail=5) == "maddy started\n" and runner.calls[-1][1:] == ["logs", "--tail", "5", "liminal-mail-new-test"]
     assert d.exec("liminal-mail-new-test", "maddy", "creds", "list") == "ok from inside\n" and runner.calls[-1][1:] == ["exec", "liminal-mail-new-test", "maddy", "creds", "list"]

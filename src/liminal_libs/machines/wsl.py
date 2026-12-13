@@ -181,6 +181,40 @@ KEEP_RUNNING = ("sh", "-c", "while :; do sleep 3600; done")  # a started install
 KEPT_COMMAND = subprocess.list2cmdline(["--exec", *KEEP_RUNNING])
 _KEPT = re.compile(r'(?:^|\s)-d\s+("?)([^"\s]+)\1\s+' + re.escape(KEPT_COMMAND) + r"\s*$")
 NO_SYSTEMD = "LIMINAL-NO-SYSTEMD"
+
+# No systemctl stop timeout (it can escalate), no distribution-wide termination.
+# A guest without systemd must become idle on its own.
+DRAIN_SCRIPT = r"""set -eu
+if [ -S /var/run/docker.sock ]; then
+    ids=$(docker --host unix:///var/run/docker.sock ps -q)
+    for id in $ids; do
+        docker --host unix:///var/run/docker.sock stop --signal TERM -t -1 "$id" >/dev/null
+    done
+    remaining=$(docker --host unix:///var/run/docker.sock ps -q)
+    [ -z "$remaining" ] || { echo "containers still running: $remaining" >&2; exit 1; }
+fi
+if [ "$(cat /proc/1/comm)" = systemd ]; then
+    units=$(systemctl list-units --type=service --state=running --plain --no-legend --no-pager)
+    services=$(printf '%s\n' "$units" | awk 'NF {print $1}')
+    for u in $services; do
+        case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
+        systemctl kill --kill-whom=main --signal=TERM "$u"
+        for attempt in $(seq 60); do
+            state=$(systemctl show -p ActiveState --value "$u")
+            case "$state" in active|deactivating) sleep 1;; *) break;; esac
+        done
+        [ "$state" = inactive ] || { echo "$u left ($state)" >&2; exit 1; }
+    done
+    units=$(systemctl list-units --type=service --state=running,activating,deactivating --plain --no-legend --no-pager)
+    for u in $(printf '%s\n' "$units" | awk 'NF {print $1}'); do
+        case "$u" in systemd-*|dbus*|user@*|*getty*|polkit.service) continue;; esac
+        echo "$u still running" >&2
+        exit 1
+    done
+fi
+sync
+echo drained
+"""
 # a pause: each running service but the system's own plumbing frozen by systemd's cgroup freezer (systemd 246+, cgroup v2)
 FREEZE_SCRIPT = (
     f'[ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] || {{ echo {NO_SYSTEMD}; exit 0; }}; '
@@ -481,10 +515,28 @@ class Wsl:
 
     def unregister(self, name: str) -> str:
         """A distribution unregistered: its disk and everything in it deleted for good (one that runs is stopped first)."""
+        self.terminate(name)
         return self.own("--unregister", name, timeout=600)
 
-    def terminate(self, name: str) -> str:
-        return self.own("--terminate", name, timeout=60)
+    def terminate(self, name: str, *, drained=None) -> str:
+        """Drain guest services and wait for WSL to report a natural stop."""
+        current = self.distribution(name)
+        if current and current.state == "Stopped":
+            return ""
+        if not _running(current):
+            raise WslError(f"{name}: cannot verify guest state")
+        out = self.run(name, "sh", "-c", DRAIN_SCRIPT, user="root", timeout=600)
+        if out.strip() != "drained":
+            raise WslError(f"{name}: guest drain not confirmed: {out.strip()}")
+        if drained is not None and _running(self.distribution(name)):
+            drained()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            current = self.distribution(name)
+            if current and current.state == "Stopped":
+                return out
+            time.sleep(0.5)
+        raise WslError(f"{name} left running: services or sessions still active")
 
     def run(self, name: str, *command: str, user: str | None = None, stdin: str | None = None, timeout: float = TIMEOUT_S, out=None) -> str:
         """A command in the distribution (as `user`, root when said), its output; WslError with the error's
@@ -828,6 +880,7 @@ class WslDistribution(MachinePlugin):
         if ours and goes and accept_risk is not True:
             raise UninstallRefused(f"{target.name} holds Liminal's services: unregistering it deletes them, their data "
                                    f"and what reaches them, for good: {goes}")
+        self._drain(target.name)
         self.wsl.unregister(target.name)
         self._tasks["paused"].pop(target.name.lower(), None)
         self._tasks["kept"].pop(target.name.lower(), None)
@@ -918,17 +971,29 @@ class WslDistribution(MachinePlugin):
                 "ok": bool(frozen) or not failed,
                 "lines": ([", ".join(frozen)] if frozen else []) + ([f"not paused: {', '.join(failed)}"] if failed else [])}
 
+    def _drain(self, name):
+        def close_idle_sessions():
+            key = name.lower()
+            with self._holds["lock"]:
+                held = self._holds["sessions"].get(key)
+            sessions = [held, self._tasks["kept"].get(key), *self._tasks["left"].get(key, ())]
+            for session in sessions:
+                if session is not None and session.poll() is None:
+                    session.terminate()  # only our idle wsl.exe, after guest services closed
+
+        self.wsl.terminate(name, drained=close_idle_sessions)
+        self._drop_holds(name)
+
     def stop_install(self, name, accept_held=False) -> dict:
-        """An install stopped (`wsl --terminate`): every program in it ends; Start brings it back. One a service holds
+        """An install drained and verified stopped; Start brings it back. One a service holds
         up (1.96.0) only once accepted in so many words (`accept_held`), the services that stop with it named."""
         target = self._install(name)
-        if target.state != "Running":
+        if target.state == "Stopped":
             return {"said": f"{target.name} is stopped already", "ok": True}
         held = self.held_by(target.name)
         if held and accept_held is not True:
             raise Asked(f"{target.name} holds services up for {', '.join(held)}: they stop with it", ACCEPT_HELD)
-        self.wsl.terminate(target.name)
-        self._drop_holds(target.name)
+        self._drain(target.name)
         self._tasks["left"].pop(target.name.lower(), None)  # 1.112.3: a session an earlier app left ends with it
         self._tasks["paused"].pop(target.name.lower(), None)
         held = self._tasks["kept"].pop(target.name.lower(), None)
@@ -965,8 +1030,8 @@ class WslDistribution(MachinePlugin):
         if not target.key:
             raise ValueError(f"WSL's record of {target.name} was not read: it cannot be renamed here")
         lines = []
+        self._drain(target.name)
         if target.state == "Running":
-            self.wsl.terminate(target.name)
             self._tasks["paused"].pop(target.name.lower(), None)
             self._tasks["kept"].pop(target.name.lower(), None)
             self._tasks["left"].pop(target.name.lower(), None)  # ended with it
@@ -1046,7 +1111,7 @@ class WslDistribution(MachinePlugin):
                  "fields": [{"name": "name", "label": "Distribution", "type": "fixed"},
                             {"name": ACCEPT_HELD, "type": "accept", "title": "Stop the services it holds?", "yes": "Stop them too",
                              "words": "Liminal's services run in it: they stop with it, and Start brings none of them back."}],
-                 "confirm": {"title": "Stop {name}?", "words": "Every program running in {name} ends now (wsl --terminate); Start brings it back.",
+                 "confirm": {"title": "Stop {name}?", "words": "Services in {name} are asked to stop; Start brings it back.",
                              "yes": "Stop it"}},
                 {"id": "rename", "hook": "rename_install", "title": "Rename a distribution",
                  "note": (f"Letters, digits, dots, dashes and underscores. {self.distribution_name}, this plugin's own, keeps "
@@ -1205,9 +1270,10 @@ class WslDistribution(MachinePlugin):
                     step("distribution", True, f"{name} imported from {tarball.name} into {self.data / 'root'}")
             if "conf" in wanted:
                 begin("conf", f"writing /etc/wsl.conf (systemd, the default user {self.user}) and restarting {name}")
+                self._drain(name)
                 self.wsl.write_file(name, "/etc/wsl.conf", f"[boot]\nsystemd=true\n\n[user]\ndefault={self.user}\n")
                 self.wsl.script(name, f"id -u {shlex.quote(self.user)} >/dev/null 2>&1 || useradd -m -s /bin/bash {shlex.quote(self.user)}\n")
-                self.wsl.terminate(name)
+                self._drain(name)
                 step("conf", True, f"/etc/wsl.conf: systemd on, default user {self.user} (made when absent); {name} restarted")
             if "docker" in wanted:
                 if self.engine()["installed"]:

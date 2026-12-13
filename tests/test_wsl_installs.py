@@ -166,7 +166,7 @@ def test_start_pause_resume_and_stop(machine, monkeypatch):
     assert [a.get("disabled", False) for a in st["tables"][0]["tasks"]["actions"]][1:4] == [False, True, False]  # Start resumes it
     resumed = p.start_install("Liminal-Ubuntu")
     assert resumed["said"] == "Liminal-Ubuntu resumed: 2 services running again" and p.paused("Liminal-Ubuntu") == [] and fake.frozen == []
-    assert p.stop_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu stopped" and ["wsl", "--terminate", "Liminal-Ubuntu"] in fake.calls
+    assert p.stop_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu stopped" and any(wsl_mod.DRAIN_SCRIPT in c for c in fake.calls)
     assert p.stop_install("Liminal-Ubuntu")["said"] == "Liminal-Ubuntu is stopped already"
     fake.systemd = False
     with pytest.raises(ValueError, match="does not run systemd"):
@@ -229,7 +229,7 @@ def test_an_install_renamed_in_wsls_own_record_and_liminals_own_followed_through
     p.pick_install("Ubuntu")
     said = p.rename_install("Ubuntu", "Ubuntu-Work")  # the user's own, running: stopped first
     assert said["ok"] and said["said"] == "Ubuntu is Ubuntu-Work now" and said["lines"][0] == "Ubuntu stopped first"
-    assert ["wsl", "--terminate", "Ubuntu"] in fake.calls and fake.renamed == [("{ubuntu}", "Ubuntu-Work")]
+    assert any(wsl_mod.DRAIN_SCRIPT in c for c in fake.calls) and fake.renamed == [("{ubuntu}", "Ubuntu-Work")]
     assert p.chosen() == "Ubuntu-Work" and [i.name for i in p.installs()][0] == "Ubuntu-Work"  # the choice follows it
     for bad, words in (("Ubuntu Work", "letters, digits"), ("-x", "letters, digits"), ("ubuntu-22.04", "named Ubuntu-22.04 already")):
         with pytest.raises(ValueError, match=words):
@@ -258,3 +258,28 @@ def test_update_packages_updates_the_install_chosen(machine):
     done = p.update_packages(log=lines.append)
     assert done[-1]["ok"] and done[-1]["detail"] == "Ubuntu's packages brought up to date by apt"
     assert any(c[:3] == ["wsl", "-d", "Ubuntu"] and "sh" in c for c in fake.calls)  # the user's own: they chose it
+
+
+@pytest.mark.parametrize("action", ["stop", "rename", "uninstall", "conf"])
+def test_guest_drain_failure_blocks_changes(machine, monkeypatch, action):
+    fake, wsl, folder, spawned = machine
+    plugin = UbuntuLike(wsl=wsl, data=folder)
+    fake._set("Liminal-Ubuntu", "Running")
+    run = wsl.run
+
+    def blocked(name, *command, **kwargs):
+        if wsl_mod.DRAIN_SCRIPT in command:
+            raise wsl_mod.WslError("database busy")
+        return run(name, *command, **kwargs)
+
+    monkeypatch.setattr(wsl, "run", blocked)
+    if action == "conf":
+        result = plugin.setup(steps=["conf"], log=lambda text: None)
+        assert result[-1]["ok"] is False and "database busy" in str(result)
+    else:
+        with pytest.raises(wsl_mod.WslError, match="database busy"):
+            {"stop": lambda: plugin.stop_install("Ubuntu", True),
+             "rename": lambda: plugin.rename_install("Ubuntu", "Ubuntu-Work"),
+             "uninstall": lambda: plugin.uninstall("Ubuntu", True)}[action]()
+    assert not fake.renamed and not fake.unregistered and not fake.files and not spawned
+    assert all(c[1] != "--terminate" for c in fake.calls)

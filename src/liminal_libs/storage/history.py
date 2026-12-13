@@ -24,6 +24,8 @@ revisions (small, and changed), so the filtered view and the as-of reads come ou
 """
 from __future__ import annotations
 
+from ..lifecycle import open_database
+
 import functools
 import os
 import sqlite3
@@ -200,7 +202,7 @@ class Reader:
         if self._db is None:
             import duckdb
 
-            self._db = duckdb.connect(":memory:", config={"memory_limit": READ_MEMORY, "threads": READ_THREADS})
+            self._db = open_database(duckdb.connect, ":memory:", config={"memory_limit": READ_MEMORY, "threads": READ_THREADS})
         return self._db
 
     def _alias(self, path: Path) -> str:
@@ -344,7 +346,7 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
     part = dest / (name + ".part")
     sums: dict[str, tuple[int, int, float]] = {}
     written = False
-    db = duckdb.connect(str(part), config={"memory_limit": WRITE_MEMORY, "threads": WRITE_THREADS})
+    db = open_database(duckdb.connect, str(part), config={"memory_limit": WRITE_MEMORY, "threads": WRITE_THREADS})
     try:
         for table, cols in TABLES.items():
             db.execute(f"CREATE TABLE {table} (ticker VARCHAR, timespan VARCHAR, multiplier INTEGER, ts BIGINT, "

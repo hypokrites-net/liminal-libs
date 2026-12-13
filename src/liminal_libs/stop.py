@@ -21,7 +21,7 @@ says what it would end and changes nothing.
 is still running after the timeout is reported (its id, what it runs, its owner, how long it was asked) with exit code 1
 and a line saying to run again with --kill; nothing is killed. With --kill, what is left after the timeout is forced,
 but only what holds no data: a data holder (mongod, the MongoDB host, a ledger row written as holding data) is asked
-to end in its own clean way (mongod: MongoDB's shutdown command), never forced, unless it is named: --pid N --kill.
+to end in its own clean way (mongod: MongoDB's shutdown command), never forced even when named.
 
 Exit codes: 0, everything asked ended (or, for --list and ASK, was answered); 1, something did not end, or an ASK found
 nothing to answer; 2, the command was not understood; 3, a node or an app refused it.
@@ -240,7 +240,7 @@ class SignalCommand(_Hillock):
         """TERM or KILL to `apps` (names; None: every app) or one plugin; then what of theirs still runs asked to end by
         its tree (TERM), and what has not ended after the timeout reported, not killed (1.88.4). `kill` (--kill): what
         is left then, holding no data, is forced; KILL (asked for outright) forces it at once. `pid`: that process alone
-        (one of Liminal's), which `kill` may force even while it holds data. `listing`: what it would end, nothing
+        (one of Liminal's), still subject to holder protection. Listing: what it would end, nothing
         changed."""
         from . import nodes
 
@@ -331,15 +331,13 @@ class SignalCommand(_Hillock):
     def end(self, roots: list, sig: Signal, wait: float, began: float, force: bool, named: set | None = None) -> bool:
         """`roots` asked to end by their trees (lifecycle.end_trees): TERM and `wait` (KILL: what holds no data at
         once, a data holder asked cleanly and given `wait`); `force` (--kill, or KILL): what holds no data and is
-        still running after it is forced; `named`, ids that may be forced while they hold data. What is left is said
+        still running after it is forced. What is left is said
         with its owner and how long it was asked. Whether anything is left."""
         rows = self.ledger.rows()
         of = {r.pid: r for r in rows}
-        pids = {p.pid for p in roots}
-        jobs = {r.pid: lifecycle.job_of(r.tie) for r in rows if r.pid in pids and lifecycle.job_of(r.tie)}
         out = lifecycle.end_trees(roots, Signal.KILL if sig is Signal.KILL else Signal.TERM, wait, table=self.table,
                                   killer=self.killer, clock=self.clock, sleep=self.sleep, protect=self.protected(),
-                                  rows=rows, escalate=force and sig is not Signal.KILL, force=named or ())
+                                  rows=rows, escalate=force and sig is not Signal.KILL, ledger=self.ledger)
         known = {p.pid: p for p in roots} | {p.pid: p for p in self.table.list()}
         left = held = False
         for r in out:
@@ -354,33 +352,15 @@ class SignalCommand(_Hillock):
                 lifecycle.is_liminal(p, self.venvs) else "started by one of Liminal's"
             self.say(Line(_said(p) if p else "a child", "left", r["pid"],
                           f"{r.get('why', '')}; owner {owner}; asked {max(self.clock() - began, 0.0):.1f} s ago"))
-        # what a row's own job holds (the interpreter its redirector started): ended at once, read from the ledger
-        # before the trees were ended (1.87.0); 1.88.4: only when forcing, and never a data holder's job; 1.110.0
-        # (item 14): nor the job of a starter a data holder could not leave (it runs inside it), named or not
-        end_job = getattr(self.killer, "end_job", None)
-        inside = lifecycle.inside_jobs(rows, self.table.list()) if force and callable(end_job) and jobs else set()
-        for pid, job in jobs.items() if force and callable(end_job) else ():
-            row = of.get(pid)
-            if row is not None and lifecycle.row_holds_data(row) and pid not in (named or ()):
-                continue
-            if row is not None and (row.pid, row.started) in inside:
-                self.say(Line(f"job {job}", "left", pid, "a data holder runs inside it (it could not leave its "
-                                                         "starter's job): never forced"))
-                continue
-            if end_job(job):
-                self.say(Line(f"job {job}", "killed", pid, "everything in it"))
-        if left and not force:
-            self.say(Line("Liminal", "not ended", None, f"what is left was asked and not killed: {lifecycle.KILL_HINT} "
-                                                         "(a data holder only when named: --pid N --kill)"))
-        elif held:
-            self.say(Line("Liminal", "not ended", None, "a data holder is never forced: name it (--pid N --kill) to "
-                                                         "force it"))
+        # A job can include unlisted holders. Only verified individual PIDs may be forced.
+        if held:
+            self.say(Line("Liminal", "not ended", None, "a data holder is never forced"))
+        elif left and not force:
+            self.say(Line("Liminal", "not ended", None, lifecycle.KILL_HINT))
         return left
 
     def one(self, pid: int, sig: Signal, timeout: float, listing: bool = False, kill: bool = False) -> int:
-        """--pid N: that process and what it started asked to end (TERM; mongod, its shutdown); `kill`: what is left
-        of them after the timeout forced, the process named even while it holds data (what it started that holds data
-        is not). Only a process of Liminal's (the ledger's, or Liminal's by what it runs), never this command."""
+        """Refuse a data holder named by PID. Use the owning service for its clean shutdown."""
         began = self.clock()
         p = next((x for x in self.table.list() if x.pid == pid), None)
         if p is None:
@@ -397,9 +377,12 @@ class SignalCommand(_Hillock):
         if listing:
             self.say(Line(_said(p), "would end", pid))
             return EXIT_OK
+        if lifecycle.holds_data(p, [row] if row else []):
+            self.say(Line(_said(p), "refused", pid, "holds data: stop its owning service instead"))
+            return EXIT_REFUSED
         if sig is Signal.KILL and not kill:
             sig = Signal.TERM
-        return EXIT_LEFT if self.end([p], sig, max(timeout, 0.0), began, force=kill, named={pid} if kill else None) \
+        return EXIT_LEFT if self.end([p], sig, max(timeout, 0.0), began, force=kill) \
             else EXIT_OK
 
     def ask(self, plugin: str | None, what: str = "status", every: bool = False) -> int:
@@ -484,11 +467,11 @@ def signal_main(argv: list[str] | None = None, command: SignalCommand | None = N
     ap.add_argument("--all", action="store_true", help="every app and plugin on this machine")
     ap.add_argument("--app", action="append", choices=sorted(APPS), help="this app (more than once: these)")
     ap.add_argument("--plugin", help="this plugin")
-    ap.add_argument("--pid", type=int, help="this process of Liminal's (and what it started) alone")
+    ap.add_argument("--pid", type=int, help="this nonholder process of Liminal's (and what it started) alone")
     ap.add_argument("--timeout", type=float, default=lifecycle.TERM_TIMEOUT_S,
                     help="seconds TERM is given; what is left then is reported (forced only with --kill)")
     ap.add_argument("--kill", action="store_true",
-                    help="force what is left after the timeout, if it holds no data (with --pid N: that process too)")
+                    help="force what is left after the timeout, if it holds no data")
     ap.add_argument("--list", action="store_true", help="say what would be ended, and change nothing")
     ap.add_argument("--check", action="store_true", help="ASK --all: every plugin, its mode and deadlines, what runs")
     try:
@@ -517,11 +500,11 @@ def signal_main(argv: list[str] | None = None, command: SignalCommand | None = N
 
 def stop_main(argv: list[str] | None = None, command: SignalCommand | None = None) -> int:
     """liminal-stop: liminal-signal TERM --all (--kill: what is left after the timeout forced, if it holds no data;
-    --app NAME: those apps only; --pid N: that process alone, which --kill may force even while it holds data)."""
+    --app NAME: those apps only; --pid N: that process alone)."""
     ap = argparse.ArgumentParser(prog="liminal-stop", description="end every Liminal app, plugin and process here")
     ap.add_argument("--kill", action="store_true",
-                    help="force what is left after the timeout, if it holds no data (with --pid N: that process too)")
-    ap.add_argument("--pid", type=int, help="this process of Liminal's (and what it started) alone")
+                    help="force what is left after the timeout, if it holds no data")
+    ap.add_argument("--pid", type=int, help="this nonholder process of Liminal's (and what it started) alone")
     ap.add_argument("--list", action="store_true", help="say what would be ended, and change nothing")
     ap.add_argument("--timeout", type=float, default=lifecycle.TERM_TIMEOUT_S)
     ap.add_argument("--app", action="append", choices=sorted(APPS))

@@ -21,6 +21,8 @@ a call that only reads makes no file. The file is this system's own: on a folder
 is made for this account alone (0700) and the file too (0600): it lists this machine's containers' addresses."""
 from __future__ import annotations
 
+from .lifecycle import open_database
+
 import json
 import os
 import sqlite3
@@ -89,7 +91,7 @@ class NetBook:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if os.name != "nt":
                 os.chmod(self.path.parent, 0o700)
-        db = sqlite3.connect(str(self.path), timeout=10)
+        db = open_database(sqlite3.connect, str(self.path), timeout=10)
         try:
             for s in SCHEMA:
                 db.execute(s)

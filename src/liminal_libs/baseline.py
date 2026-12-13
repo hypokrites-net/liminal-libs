@@ -29,6 +29,8 @@ call that only reads what is learned, `learning` or `describe`, opens it for tha
 in memory is capped, a flow's words too; no thread is started."""
 from __future__ import annotations
 
+from .lifecycle import open_database
+
 import ipaddress
 import math
 import os
@@ -387,7 +389,7 @@ class Baseline:
                     self._conn = None
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None, check_same_thread=False)
+        conn = open_database(sqlite3.connect, str(self.path), timeout=10, isolation_level=None, check_same_thread=False)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")

@@ -1,8 +1,7 @@
 """Every shutdown is clean (1.88.4; the user, 2026-11-24: "all shutdowns need to be clean").
 
 liminal-stop and liminal-signal ask (TERM) and report what did not end, killing nothing unless --kill is given; with
---kill only what holds no data is forced, a data holder (mongod, the MongoDB host, a ledger row holding data) only when
-named (--pid N --kill); an app's late plugin has its trees asked again and left; an explicit KILL never kills a data
+--kill only what holds no data is forced; an app's late plugin has its trees asked again and left; an explicit KILL never kills a data
 holder; mongo.stop waits for the server's process and never kills it; a data holder is never in a job that ends it
 with its owner; and the library's other forcing places ask and report.
 
@@ -130,22 +129,21 @@ def test_with_kill_what_holds_no_data_is_forced_and_a_data_holder_never_is():
     assert kills(table) == [9011]  # what holds no data, forced once its time was up
     assert (9003, "SHUTDOWN") in table.sent and 9003 in table.rows and 9010 in table.rows
     assert any("(pid 9003): left: it holds data" in line for line in out)
-    assert any("never forced: name it (--pid N --kill)" in line for line in out)
+    assert any("never forced" in line for line in out)
     # liminal-signal KILL --kill: the same holders spared
     cmd, out, clock = command(table, ledger)
     cmd.signal(Signal.KILL, kill=True)
     assert 9003 not in kills(table) and 9010 not in kills(table)
 
 
-def test_a_data_holder_named_by_pid_is_forced_only_with_kill():
+def test_a_data_holder_named_by_pid_refuses_force():
     table = FakeTable([mongod()], ignores={9003})
     ledger = MemoryLedger(table)
     ledger.add(mongod_row())
     cmd, out, clock = command(table, ledger)
-    assert cmd.signal(Signal.TERM, pid=9003, timeout=5) == stop.EXIT_LEFT  # asked (its shutdown), not forced
-    assert table.sent == [(9003, "SHUTDOWN")]
-    assert cmd.signal(Signal.TERM, pid=9003, timeout=5, kill=True) == stop.EXIT_OK
-    assert table.sent[-2:] == [(9003, "SHUTDOWN"), (9003, "KILL")] and 9003 not in table.rows
+    assert cmd.signal(Signal.TERM, pid=9003, timeout=5) == stop.EXIT_REFUSED
+    assert cmd.signal(Signal.TERM, pid=9003, timeout=5, kill=True) == stop.EXIT_REFUSED
+    assert table.sent == [] and 9003 in table.rows
     # a process that is not Liminal's is never touched by its id
     other = FakeTable([Proc(9020, 1, "C:/Other/x.exe", "x", 2)])
     cmd, out, clock = command(other)
@@ -158,7 +156,7 @@ def test_end_trees_spares_a_data_holder_by_what_it_runs_even_with_no_ledger_row(
     assert {r["pid"]: r["how"] for r in out} == {7001: "left", 7002: "killed"}
     assert table.sent == [(7002, "KILL"), (7001, "SHUTDOWN")]
     assert lifecycle.end_trees([table.rows[7001]], Signal.KILL, 0, table=table, killer=table, rows=[],
-                               force={7001})[0]["how"] == "killed"
+                               force={7001})[0]["how"] == "left"
 
 
 # -- 2. an app: a late plugin's trees asked again and left; an explicit KILL never kills a data holder ----------------
@@ -252,8 +250,10 @@ def test_the_keepers_end_shuts_the_server_down_through_stop_and_says_when_it_is_
             return True  # its clients are gone at the first look
 
     said = []
-    mongo.keep(Path("data"), Gone(), said.append, starter=lambda d: None, answers=lambda: True,
-               alive=lambda pid: False, started_of=lambda p: 7)
+    row = mongod_row()
+    monkeypatch.setattr(lifecycle, "mine", lambda owner: [row])
+    mongo.keep(Path("data"), Gone(), said.append, starter=lambda d: row.pid, answers=lambda: True,
+               alive=lambda pid: True, started_of=lambda p: row.started)
     assert asked and asked[0].get("log") == said.append
     assert any("left running, not killed" in s for s in said)
 
@@ -306,6 +306,23 @@ def test_a_data_holder_is_never_in_a_kill_on_close_job_and_other_children_stay_t
     lifecycle.spawn(["x.exe"], owner="o", kind="k", popen=popen, ledger=ledger)
     assert ("owner's", "limits", lifecycle.JOB_KILL_ON_CLOSE | lifecycle.JOB_BREAKAWAY_OK) in calls
     assert not made[-1]["creationflags"] & lifecycle.CREATE_BREAKAWAY_FROM_JOB
+
+
+def test_holder_is_registered_before_resume_and_left_on_resume_failure(monkeypatch):
+    ledger = MemoryLedger(FakeTable([Proc(8301, 1, "x", "c", 3)]))
+    monkeypatch.setattr(lifecycle.os, "name", "nt")
+    monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 3)
+
+    class RefuseResume:
+        def NtResumeProcess(self, handle):
+            assert ledger.kept[0].holds_data
+            return 1
+
+    job = lifecycle.JobTie(_K32([], "named"), RefuseResume(), kill_on_close=False)
+    with pytest.raises(OSError, match="left suspended"):
+        lifecycle.spawn(["mongod.exe"], owner="host:mongo", kind="mongod",
+                        popen=lambda *a, **k: _Child(), ledger=ledger, job=job)
+    assert ledger.kept[0].pid == _Child.pid
 
 
 def test_a_data_holder_whose_starters_job_allows_no_breakaway_is_started_and_said(monkeypatch):

@@ -368,7 +368,7 @@ def test_stop_ends_a_session_an_earlier_app_left_with_the_install(tmp_path):
     old = Spawned(["wsl", "-d", "Liminal-Ubuntu", "--exec", *wsl_mod.KEEP_RUNNING])
     p, fake, _ = _wsl(tmp_path, left=lambda: [("Liminal-Ubuntu", old)])
     p.status()
-    assert p.stop_install("Liminal-Ubuntu")["ok"] and ["wsl", "--terminate", "Liminal-Ubuntu"] in fake.calls
+    assert p.stop_install("Liminal-Ubuntu")["ok"] and any(wsl_mod.DRAIN_SCRIPT in c for c in fake.calls)
     assert p.taken_over("Liminal-Ubuntu") == 0  # gone with the install's stop: its app's stop has nothing left to end
 
 

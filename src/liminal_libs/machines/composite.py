@@ -22,6 +22,8 @@ Nothing is asked of anyone here, and nothing runs when unused: the tab's asks wr
 row written again at most every REWRITE_S (its `last`); the file is open only while a batch is written."""
 from __future__ import annotations
 
+from ..lifecycle import open_database
+
 import json
 import math
 import sqlite3
@@ -112,7 +114,7 @@ class Composite:
 
     def _open(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        conn = open_database(sqlite3.connect, str(self.path), timeout=10, isolation_level=None)
         conn.execute("PRAGMA journal_mode=WAL")
         if conn.execute("PRAGMA user_version").fetchone()[0] != VERSION:
             for statement in SCHEMA:
@@ -309,7 +311,7 @@ class Composite:
         with self._lock:
             if not self.path.exists() or infrastructure.foreign(self.path.parent):
                 return {}
-            conn = sqlite3.connect(str(self.path), timeout=10)
+            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
             try:
                 rows = conn.execute(
                     "SELECT e.key, v.source, v.claim, v.last FROM evidence v JOIN entities e ON e.id = v.entity"
@@ -350,7 +352,7 @@ class Composite:
         with self._lock:
             if not self.path.exists():
                 return []
-            conn = sqlite3.connect(str(self.path), timeout=10)
+            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
             try:
                 rows = conn.execute("SELECT kind, key, what, why, left, tries, first, last FROM queue WHERE done IS"
                                     " NULL ORDER BY first, id LIMIT ?", (int(limit),)).fetchall()
@@ -366,7 +368,7 @@ class Composite:
         with self._lock:
             if not self.path.exists():
                 return None
-            conn = sqlite3.connect(str(self.path), timeout=10)
+            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
             try:
                 row = conn.execute("SELECT e.lat, e.lon, e.label, e.confidence, e.sources FROM estimates e JOIN"
                                    " entities n ON n.id = e.entity WHERE n.kind = 'router' AND n.key = ?",

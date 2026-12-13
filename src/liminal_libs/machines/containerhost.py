@@ -844,6 +844,7 @@ class Runtime:
         raise NotImplementedError
 
     def stop(self, container: str, seconds: int) -> None:
+        """Ask for graceful shutdown. Raise if still running after seconds. Never force."""
         raise NotImplementedError
 
     def rename(self, container: str, new: str) -> None:
@@ -981,6 +982,21 @@ class _SvcState:
         # check before that work's first change read them, taken by its keeping (at most REUSE_KEPT)
         self.checked: dict[tuple[str, str], tuple[object, dict[int, bytes]]] = {}
         self.reads: dict[str, tuple[float, list, list | None]] = {}  # a target -> (when, its services, its volumes)
+
+
+class StopFailed(Refusal):
+    """A stop could not be confirmed. Even rollback must leave the service alone."""
+
+
+def _stop_checked(rt, name, seconds):
+    try:
+        if rt.stop(name, seconds) is False:
+            raise RuntimeError("stop refused")
+        state = rt.state(name)
+        if state is None or state.get("state") not in ("exited", "stopped", "created", "dead"):
+            raise RuntimeError("still running or state unknown")
+    except Exception as e:
+        raise StopFailed(f"{name} left after stop: {e}") from e
 
 
 class ContainerHost(MachinePlugin):
@@ -2452,7 +2468,7 @@ class ContainerHost(MachinePlugin):
         try:
             work.check()
             if dict(facts["containers"][cname]).get("state") in RUNNING:
-                rt.stop(cname, 30)
+                _stop_checked(rt, cname, 30)
                 ran.append((cname, None))
             kept = self._keep_all(work, rt, [cname])
             removed = cname in kept and self._remove_after(work, rt, kept[cname])
@@ -2632,7 +2648,7 @@ class ContainerHost(MachinePlugin):
             if st is None:
                 return True
             if st.get("state") in RUNNING:
-                rt.stop(cname, stop_s)
+                _stop_checked(rt, cname, stop_s)
                 work.line(f"undone: {cname} stopped (given {stop_s} s to end on its own)")
             try:
                 self._remove_kept(work, rt, cname)
@@ -2644,6 +2660,11 @@ class ContainerHost(MachinePlugin):
                 work.line(f"undone: {cname} named {name}, stopped, its log kept with it, so that the one before takes "
                           "its name back. Remove… removes it (its plan asks whether to remove it without its log)")
                 return True
+        except StopFailed as e:
+            work.line(f"{cname} could not be removed: {e}")
+            if aside is not None:
+                raise
+            return False
         except C.LogNotKept:  # said where it was refused
             work.line(f"{cname} is left as it is, stopped")
             return False
@@ -2979,7 +3000,7 @@ class ContainerHost(MachinePlugin):
             cname = C.container_name(sid, part.name)
             st = rt.state(cname) or {}
             if st.get("state") in ("running", "restarting", "paused"):
-                rt.stop(cname, part.stop_s)
+                _stop_checked(rt, cname, part.stop_s)
                 work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
         self._let_go(t, sid, work.line)
         return {"said": f"{sid} stopped on {t.id}", "ok": True}
@@ -3612,7 +3633,7 @@ class ContainerHost(MachinePlugin):
                 step = {"cname": cname, "aside": aside, "part": part, "ran": False, "renamed": False, "made": False}
                 done.append(step)
                 if st.get("state") in RUNNING:
-                    rt.stop(cname, part.stop_s)
+                    _stop_checked(rt, cname, part.stop_s)
                     step["ran"] = True
                     work.line(f"{cname} stopped")
                 # 1.111.1 (the user, 2026-11-30: "Keep it until answered"): where the engine keeps the one set aside
@@ -3636,6 +3657,8 @@ class ContainerHost(MachinePlugin):
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
             self._proven(work, rt, sid, [part.name for part in spec.parts])  # every part answered
+        except StopFailed:
+            raise
         except BaseException:
             self._undo_update(work, t, rt, sid, done, names)
             if backup_dir is not None:
@@ -3769,7 +3792,7 @@ class ContainerHost(MachinePlugin):
                 cname = C.container_name(sid, part.name)
                 st = rt.state(cname)  # none is there after an undo that could not name the one before back
                 if st is not None and st.get("state") in RUNNING:
-                    rt.stop(cname, part.stop_s)
+                    _stop_checked(rt, cname, part.stop_s)
                     ran.append((cname, part))
                     work.line(f"{cname} stopped (given {part.stop_s} s to end on its own)")
             # 1.116.4 (T37c, the T37b verify's PE): every current container's log kept now, stopped (whole), before
@@ -3779,6 +3802,8 @@ class ContainerHost(MachinePlugin):
                 self._put_back(work, rt, sid, puts, began)
             else:
                 work.check()  # the last look for a Cancel before the swap
+        except StopFailed:
+            raise
         except BaseException:
             if began:  # a volume may hold the backup: never started again on it; said in the refusal
                 self._let_go_stopped(work, t, rt, sid, [c for c, _ in ran], say=False)
@@ -3975,7 +4000,7 @@ class ContainerHost(MachinePlugin):
                 cname = C.container_name(sid, part.name)
                 st = states[cname] = rt.state(cname) or {}
                 if st.get("state") in ("running", "restarting", "paused"):
-                    rt.stop(cname, part.stop_s)
+                    _stop_checked(rt, cname, part.stop_s)
                     ran.append((cname, part))
             # 1.116.4 (T37c, the T37b verify's PE): every part's log kept, each stopped, before any part is made again:
             # one that cannot be kept refuses with every part as it was (started again), never half made
@@ -3998,6 +4023,8 @@ class ContainerHost(MachinePlugin):
                 rt.start(cname)
                 self._wait_healthy(work, t, rt, spec, part, cname)
             self._proven(work, rt, sid, [part.name for part in spec.parts])  # 1.111.0: made again, and it answered
+        except StopFailed:
+            raise
         except BaseException:
             # 1.111.0: what the firewall opened for it is closed again (an Expose… that closes opened nothing); its
             # containers stay as this work left them, said above: Expose… again makes them and opens it
@@ -4026,7 +4053,7 @@ class ContainerHost(MachinePlugin):
             for cname, c in sorted(facts.get("containers", {}).items()):
                 work.check()
                 if c.get("state") in ("running", "restarting", "paused"):
-                    rt.stop(cname, 30)
+                    _stop_checked(rt, cname, 30)
                     ran.append((cname, None))
             # 1.116.4 (T37c): every container's log kept, each stopped, before any is removed
             kept = self._keep_all(work, rt, names)
@@ -4036,6 +4063,8 @@ class ContainerHost(MachinePlugin):
                 self._remove_after(work, rt, kept[cname])
                 removed.append(cname)
                 work.line(f"{cname} removed (never its volumes)")
+        except StopFailed:
+            raise
         except BaseException:
             if not removed:
                 self._started_again(work, t, rt, sid, ran)
@@ -4142,28 +4171,45 @@ class ContainerHost(MachinePlugin):
     # -- the plugin's end ----------------------------------------------------------------------------------------------
     def _stop_page_services(self, which: Callable[[str], bool] = lambda sid: True) -> list[str]:
         lines: list[str] = []
+        failures = []
         for t in self.targets(fresh=True):
             if not t.ready:
                 continue
             try:
                 rt = self.runtime_of(t)
                 rows = rt.hosted()
-            except Exception:  # noqa: BLE001 - not read now: nothing to stop there
+            except Exception as e:
+                failures.append(str(e))
                 continue
             for r in rows:
                 sid = str(r.get("sid", ""))
                 if not which(sid) or r.get("lifecycle", "page") != "page" or r.get("platform") not in ("",
                                                                                                          self._platform()):
                     continue
+                spec = r.get("spec") or {}
+                grace = {p.get("name"): p.get("stop_s", 30) for p in spec.get("parts", [])}
+                secured = True
                 for part in r.get("parts") or []:
-                    if part.get("role", "current") == "current" and part.get("state") in ("running", "restarting"):
+                    if part.get("role", "current") != "current":
+                        continue
+                    if part.get("state") not in (*RUNNING, "created", "stopped", "dead", "exited"):
+                        secured = False
+                        failures.append(f"{sid}: unknown container state")
+                    if part.get("state") in RUNNING:
                         try:
-                            rt.stop(part["container"], 30)
+                            seconds = int(part.get("stop_s", grace.get(part.get("name"), 30)))
+                            if not 1 <= seconds <= 600:
+                                raise ValueError("invalid stop_s")
+                            _stop_checked(rt, part["container"], seconds)
                             lines.append(f"{part['container']} stopped")
-                        except Exception as e:  # noqa: BLE001 - said
-                            lines.append(f"{part['container']} could not be stopped: {e}")
-                self._let_go(t, sid)
+                        except Exception as e:
+                            secured = False
+                            failures.append(f"{part['container']} could not be stopped: {e}")
+                if secured:
+                    self._let_go(t, sid)
         self.forget_targets()
+        if failures:
+            raise StopFailed("; ".join(failures))
         return lines
 
     def _turned_off(self) -> bool:

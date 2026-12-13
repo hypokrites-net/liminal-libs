@@ -7,9 +7,8 @@ sure that all plugins can be started and terminated in a timely fashion and safe
 A plugin is served as a node (NETWORK.md §4.9: a Python object is a node's code) by PluginHillock: its interface is
 its hooks (each with the signature its page shows) and the lifecycle's three requests, which any node may send:
 - `term(timeout)`: TERM, graceful: what it is doing finished, its data secured, its claims given back, what it started
-  ended with its trees (TERM, KILL at its STOP_DEADLINE_S); then the node ends;
-- `kill()`: KILL, forced: what it started ended with its trees now; then the node ends (its process too, when the
-  node is a process of its own);
+  asked to end. A late or failed worker keeps the claims.
+- kill(): secure the plugin first, then force only nonholders. The node exits normally.
 - `ask(what)`: status, interface, apis, needs, mode (its mode and deadlines), processes, node: read only.
 It fires `lifecycle` (a stream signal: {"stage", "signal", "why"}) as it ends, to every node linked for it.
 
@@ -114,7 +113,7 @@ class Refused(Exception):
 class PluginHillock(Hillock):
     """A plugin as a node's code (liminal_net.Node's hillock; a net.Hillock since 1.116.0). `app` holds the plugin
     attached (its login with it); a signal reaches the plugin only through that app (App.signal_plugin).
-    `own_process`: the node is a process of its own (`serve`), which KILL ends too (`exit`)."""
+    `own_process`: the node is a process of its own (`serve`), which ends normally after claims are released."""
 
     def __init__(self, plugin, app, *, own_process: bool = False, exit: Callable[[int], None] = os._exit,
                  later: Callable[[Callable[[], None]], None] | None = None):
@@ -126,6 +125,7 @@ class PluginHillock(Hillock):
         self.node = None  # the liminal_net.Node serving it, once made (serve_plugin)
         self.peers: dict[int, dict] = {}
         self._lock = threading.Lock()
+        self.secured = threading.Event()
         self.ended: dict | None = None  # what its end came to, once ended
         self.interface = interface_of(plugin)
 
@@ -155,38 +155,64 @@ class PluginHillock(Hillock):
         self._end(Signal.TERM, "nobody is attached")
 
     # -- the lifecycle's requests ------------------------------------------------------------------------------------
-    def _end(self, sig: Signal, why: str) -> dict:
+    def _end(self, sig: Signal, why: str, *, stop_node=False) -> dict:
         with self._lock:
-            if self.ended is not None and not (sig is Signal.KILL and self.ended.get("signal") == "TERM"):
+            if self.ended is not None and self.ended["stage"] != "failed":
                 return self.ended
             self.ended = {"name": self.name, "signal": sig.value, "stage": "ending", "why": why}
-        self._fire({"stage": "ending", "signal": sig.value, "why": why})
-        try:
-            out = self.app.signal_plugin(self.name, sig) if self.app.plugin(self.name) is self.plugin else \
-                {"name": self.name, "how": "nothing", "why": "it was let go already"}
-        except Exception as e:  # noqa: BLE001 - said, and the node ends all the same
-            out = {"name": self.name, "how": "failed", "why": f"{type(e).__name__}: {e}"}
-        if self.own_process:
-            lifecycle.give_back_claims()
-        out = {**out, "signal": sig.value, "stage": "ended", "claims": lifecycle.claims_held()}
+        self._fire(dict(self.ended))
+        result = {}
+
+        def close():
+            if self.app.plugin(self.name) is not self.plugin:
+                result.update(name=self.name, how="nothing", why="already detached")
+                return
+            result.update(self.app.signal_plugin(self.name, sig, within=False))
+
+        def run():
+            try:
+                close()
+            except Exception as e:
+                result.update(name=self.name, how="failed", why=str(e))
+
+        def finish():
+            worker.join()
+            ok = result.get("how") in ("signalled", "stopped", "closed", "nothing")
+            if ok and self.own_process:
+                try:
+                    lifecycle.give_back_claims()
+                except Exception as e:
+                    ok = False
+                    result.update(how="failed", why=f"claim release: {e}")
+            out = {**result, "signal": sig.value, "stage": "ended" if ok else "failed",
+                   "claims": lifecycle.claims_held()}
+            with self._lock:
+                self.ended = out
+            self._fire(out)
+            if ok:
+                self.secured.set()
+                if stop_node:
+                    self._later(lambda: self._stop(sig.value))
+            return out
+
+        worker = threading.Thread(target=run, name=f"close-{self.name}", daemon=False)
+        worker.start()
+        worker.join(lifecycle.stop_deadline(self.plugin))
+        if not worker.is_alive():
+            return finish()
         with self._lock:
-            self.ended = out
-        self._fire({"stage": "ended", "signal": sig.value, "why": why})
-        return out
+            self.ended = late = {**self.ended, "stage": "late", "how": "late"}
+        self._fire(late)
+        threading.Thread(target=finish, name=f"secure-{self.name}", daemon=False).start()
+        return late
 
     def term(self, timeout=None) -> dict:
-        """TERM: the plugin's own end through its app, within its own STOP_DEADLINE_S (the app enforces it: KILL of
-        its trees past it; `timeout`, the caller's, is how long the caller waits), then the node stopped once this
-        is answered."""
-        out = self._end(Signal.TERM, "asked: TERM")
-        self._later(lambda: self._stop("TERM"))
-        return out
+        """Report a missed deadline while the shutdown worker continues to own its claims."""
+        return self._end(Signal.TERM, "asked: TERM", stop_node=True)
 
     def kill(self) -> dict:
-        """KILL: what it started ended with its trees now; the node stopped, and its process ended when it is one."""
-        out = self._end(Signal.KILL, "asked: KILL")
-        self._later(lambda: self._stop("KILL", exit_code=KILL_EXIT if self.own_process else None))
-        return out
+        """Even an explicit KILL waits for secure closure and normal process teardown."""
+        return self._end(Signal.KILL, "asked: KILL", stop_node=True)
 
     def ask(self, what: str = "status") -> dict:
         """What it is, read only (lifecycle.ask_of through its app; `node`: its node's own state)."""
@@ -315,7 +341,7 @@ def launcher(name: str, scope: Path | None = None, spawn=None, python: str | Non
 
     def launch() -> None:
         spawn([exe, "-m", "liminal_libs.nodes", "serve", name, "--scope", scope], owner=f"node:{name}",
-              kind="plugin-node", tied=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              kind="plugin-node", holds_data=True, tied=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
               stderr=subprocess.DEVNULL, close_fds=True)
 
     return launch
@@ -395,9 +421,10 @@ def serve(name: str, scope: Path | None = None, node_factory=None) -> str:
     try:
         why = node.serve()
     finally:
-        restore()
         if hillock.ended is None:
             hillock.shutdown()
+        hillock.secured.wait()
+        restore()
         app.terminate(Signal.TERM)
         logbook.terminal_end(2.0)
     return why

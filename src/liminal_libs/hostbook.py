@@ -77,6 +77,8 @@ ended longest ago pruned first, none kept past KEEP_DAYS after it ended; at most
 `forget` forgets them with the hosts."""
 from __future__ import annotations
 
+from .lifecycle import open_database
+
 import hashlib
 import json
 import math
@@ -608,7 +610,7 @@ class HostBook:
 
     # -- the file ----------------------------------------------------------------------------------------------------
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=10, isolation_level=None, check_same_thread=False)
+        conn = open_database(sqlite3.connect, str(self.path), timeout=10, isolation_level=None, check_same_thread=False)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")

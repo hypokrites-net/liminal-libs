@@ -98,6 +98,9 @@ class FakeWsl:
             command = args[args.index("--exec") + 1:]
             if not any(n == name for n, _, _ in self.distributions):
                 return 1, b"", b"no such distribution"
+            if command == ["sh", "-c", wsl_mod.DRAIN_SCRIPT]:
+                self.distributions = [(n, "Stopped" if n == name else state, v) for n, state, v in self.distributions]
+                return 0, b"drained", b""
             if command[:2] == ["docker", "--version"]:
                 return (0, b"Docker version 28.1.1, build 4eba377\n", b"") if self.docker_installed else (127, b"", b"docker: command not found")
             if command[:2] == ["docker", "info"]:
@@ -109,6 +112,7 @@ class FakeWsl:
                 self.scripts.append(("root" if "-u" in args and args[args.index("-u") + 1] == "root" else "user", "script"))
                 return 0, b"systemd\n", b""
             if command[:2] == ["sh", "-c"]:
+                self.distributions = [(n, "Running" if n == name else state, v) for n, state, v in self.distributions]
                 self.files[command[2]] = "written"
                 return 0, b"", b""
             return 0, (" ".join(command) + "\n").encode(), b""
@@ -171,7 +175,7 @@ def test_a_distribution_plugin_conforms_reports_sets_up_and_offers_its_engine(mo
                                                    ("docker", True), ("engine", True), ("user", True)]
     assert ["wsl", "--install", "Ubuntu", "--name", "Liminal-Ubuntu", "--location", str(tmp_path / "root"), "--no-launch"] in fake.calls
     assert ["wsl", "--set-default-version", "2"] in fake.calls  # Liminal's own beside the user's, never the user's
-    assert fake.files == {"cat > /etc/wsl.conf": "written"} and ["wsl", "--terminate", "Liminal-Ubuntu"] in fake.calls
+    assert fake.files == {"cat > /etc/wsl.conf": "written"} and any(wsl_mod.DRAIN_SCRIPT in c for c in fake.calls)
     assert len(fake.scripts) == 4 and all(who == "root" for who, _ in fake.scripts)  # the user, Docker, the engine, the group
     assert any("Docker installed by apt" in d["detail"] for d in done) and any("liminal in the docker group" in d["detail"] for d in done)
     # with Docker inside, the plugin is present and offers the engine as a named instance

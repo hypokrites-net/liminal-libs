@@ -20,6 +20,8 @@ downloads (infrastructure.install) and read by area, so the globe asks for what 
   until then (every feature's zoom 0)."""
 from __future__ import annotations
 
+from ..lifecycle import open_database
+
 import base64
 import hashlib
 import json
@@ -291,7 +293,7 @@ class Store:
             self.folder.mkdir(parents=True, exist_ok=True)
         elif not self.path.is_file():
             raise FileNotFoundError(self.path)
-        con = sqlite3.connect(self.path, timeout=TIMEOUT_S, isolation_level=None)
+        con = open_database(sqlite3.connect, self.path, timeout=TIMEOUT_S, isolation_level=None)
         try:
             con.execute("PRAGMA foreign_keys = ON")
             if write:

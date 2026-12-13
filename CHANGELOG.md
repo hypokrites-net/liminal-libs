@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.123.0 (2026-12-13)
+
+T82: one clean-stop contract (cx-core-a-08, G25, cx-platform-infra-19, cx2-libs-17 to 22).
+
+- Protect database owners before connecting. Force requests target individual nonholders only.
+- Serialize ledger and process lock updates with OS locks. Keep claims until plugin shutdown succeeds.
+- Check graceful container stops, respect page service grace periods and drain WSL guests before changes.
+- Join recorder producers and retry pending trades before completion. MongoDB keepers verify ownership before shutdown.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.

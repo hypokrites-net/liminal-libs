@@ -147,7 +147,7 @@ def test_term_reaches_the_login_a_platform_part_and_every_plugin_in_that_order_t
     assert app.stopping and record.count("login") == 1
 
 
-def test_kill_ends_the_trees_at_once_without_waiting_and_never_asks_a_plugin_to_stop():
+def test_kill_secures_plugins_and_ends_nonholder_trees():
     record: list[str] = []
     proc, row = child_of("demo", 4002)
     grandchild = Proc(4003, 4002, "C:/x/g.exe", "grandchild", 9)
@@ -160,7 +160,7 @@ def test_kill_ends_the_trees_at_once_without_waiting_and_never_asks_a_plugin_to_
         report = app.terminate(Signal.KILL, 30)
     assert clock() == at  # nothing waited for
     assert table.sent == [(4003, "KILL"), (4002, "KILL")]  # deepest first, KILL alone
-    assert {p["how"] for p in report["processes"]} == {"killed"} and "plugin acme" not in record
+    assert {p["how"] for p in report["processes"]} == {"killed"} and "plugin acme" in record
     assert app.plugins() == {}
 
 
@@ -375,7 +375,7 @@ def test_the_ledger_file_is_written_whole_and_drops_the_rows_of_processes_gone(t
     for pid, started in ((7001, 5), (7002, 5), (7003, 5)):  # 7002 is another process now, 7003 is gone
         ledger.add(Row(pid=pid, started=started, owner="demo", owner_pid=ME, owner_started=1, kind="t", command=["x"]))
     assert [r.pid for r in ledger.rows()] == [7001]
-    assert sorted(p.name for p in (tmp_path / "processes").iterdir()) == ["here.json"]  # no temporary or lock left
+    assert sorted(p.name for p in (tmp_path / "processes").iterdir()) == ["here.json", "here.json.guard"]
     ledger.forget(7001)
     assert ledger.rows() == []
 
@@ -419,14 +419,14 @@ def test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_it
     assert lock.read_text().startswith(f"{ME} 5 ")
     clock, waits, let_go = FakeClock(), [], []
 
-    def sleep(seconds):  # the first lets go only once 10 s have passed, five times the old steal's wait
+    def sleep(seconds):  # the first lets go after the old 120 s steal threshold
         waits.append(lock.read_text() if lock.exists() else None)
         clock.sleep(seconds)
-        if clock.now - 1000.0 >= 5 * lifecycle.LOCK_WAIT_S and not let_go:
+        if clock.now - 1000.0 >= 130 and not let_go:
             let_go.append(held.__exit__(None, None, None))
     second = lifecycle.Ledger(path, table, clock=clock, sleep=sleep)
     second.add(_row())
-    assert clock.now - 1000.0 >= 5 * lifecycle.LOCK_WAIT_S and all(w.startswith(f"{ME} 5 ") for w in waits)
+    assert clock.now - 1000.0 >= 130 and all(w.startswith(f"{ME} 5 ") for w in waits)
     assert not lock.exists() and [r.pid for r in second._read()] == [7101]
     # a holder gone (no such process, or another one under its id now): taken at once
     for words in ("424242 7 1-2", f"{ME} 6 1-2"):
@@ -439,16 +439,16 @@ def test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_it
     start = clock.now
     second.rows()
     assert clock.now - start > lifecycle.LOCK_WAIT_S and not lock.exists()
-    # the first holds; a process whose table says it is gone takes the lock; the first's end leaves that one's
+    # Even a stale table cannot steal the OS lock.
     held = first._held()
     held.__enter__()
-    other = lifecycle.Ledger(path, FakeTable(), clock=clock, sleep=clock.sleep)
+    def release_first(seconds):
+        assert lock.read_text().startswith(f"{ME} 5 ")
+        held.__exit__(None, None, None)
+    other = lifecycle.Ledger(path, FakeTable(), clock=clock, sleep=release_first)
     theirs = other._held()
     theirs.__enter__()
-    taken = lock.read_text()
-    assert not taken.startswith(f"{ME} 5 ")
-    held.__exit__(None, None, None)
-    assert lock.read_text() == taken
+    assert not lock.read_text().startswith(f"{ME} 5 ")
     theirs.__exit__(None, None, None)
     assert not lock.exists()
 
@@ -499,7 +499,7 @@ def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     ledger = MemoryLedger(FakeTable([Proc(8001, ME, "x", "c", 3)]))
     monkeypatch.setattr(lifecycle._proc, "started", lambda pid: 3)
     monkeypatch.setattr(lifecycle.os, "name", "nt")
-    child = lifecycle.spawn(["mongod", "--port", "1"], owner="host:mongo", kind="mongod", popen=popen, ledger=ledger,
+    child = lifecycle.spawn(["worker", "--port", "1"], owner="demo", kind="worker", popen=popen, ledger=ledger,
                             job=lifecycle.JobTie(k32, Nt()), creationflags=0x8)
     # 1.87.0: started suspended, put in the job, then let run, so what it starts at once (the venv's redirector's
     # base interpreter) is in the job too
@@ -508,8 +508,8 @@ def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     assert k32.calls[1][2] & lifecycle.JOB_KILL_ON_CLOSE and k32.calls[2] == ("assign", 5, 77)
     assert k32.calls[3] == ("resume", 77)
     row = ledger.kept[0]
-    assert (row.pid, row.started, row.owner, row.owner_pid, row.kind, row.tie) == (8001, 3, "host:mongo", ME, "mongod", "job")
-    assert lifecycle.mine("host:mongo")[0].command == ["mongod", "--port", "1"]
+    assert (row.pid, row.started, row.owner, row.owner_pid, row.kind, row.tie) == (8001, 3, "demo", ME, "worker", "job")
+    assert lifecycle.mine("demo")[0].command == ["worker", "--port", "1"]
 
 
 def test_a_job_that_cannot_be_had_is_noted_never_fatal():
@@ -636,7 +636,7 @@ def test_kill_ends_a_plugin_nodes_own_process_after_its_trees():
         hillock._exit, hillock._later = exits.append, (lambda fn: fn())
         lifecycle.note(row, ledger)
         hillock.kill()
-    assert table.sent == [(4050, "KILL")] and node.stopped == ["KILL"] and exits == [nodes.KILL_EXIT]
+    assert table.sent == [(4050, "KILL")] and node.stopped == ["KILL"] and exits == []
 
 
 def test_a_start_that_misses_its_deadline_is_reported_and_its_tree_asked_to_end():
@@ -826,3 +826,43 @@ def test_the_plugins_found_are_counted():
     if not FOUND:  # the library's CI installs it alone: no plugin to find there
         pytest.skip("no plugin is installed here (the library's own CI installs none)")
     assert len(FOUND) >= 1
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("request_name", ["term", "kill"])
+def test_node_waits_for_worker_before_detach_and_release(monkeypatch, fail, request_name):
+    gate, finished = threading.Event(), threading.Event()
+    events = []
+
+    class Writer(Acme):
+        STOP_DEADLINE_S = 0.01
+
+        def app_stopping(self):
+            gate.wait(3)
+            finished.set()
+            if fail:
+                raise OSError("write failed")
+            events.append("secured")
+
+    app = Demo([])
+    node, hill = nodes.plugin_node(Writer(), app, node_factory=StandInNode, own_process=True)
+    hill._later = lambda fn: fn()
+    hill._exit = lambda code: events.append("exit")
+    monkeypatch.setattr(lifecycle, "give_back_claims", lambda: events.append("released"))
+    try:
+        assert getattr(hill, request_name)()["stage"] == "late"
+        assert hill.kill()["stage"] == "late"
+        assert app.plugin("acme") is hill.plugin and not events and not node.stopped
+    finally:
+        gate.set()
+    assert finished.wait(2)
+    for _ in range(200):
+        if hill.ended["stage"] == "failed" or node.stopped:
+            break
+        time.sleep(0.01)
+    if fail:
+        assert hill.ended["stage"] == "failed"
+        assert app.plugin("acme") is hill.plugin and not events and not node.stopped
+    else:
+        assert events == ["secured", "released"] and node.stopped == [request_name.upper()]
+        assert app.plugin("acme") is None

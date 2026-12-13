@@ -492,7 +492,10 @@ class App(Terminal):
             together = min(deadline, lifecycle.deadline_in(min(longest, lifecycle.PLUGINS_DEADLINE_S)))
             objects += lifecycle.deliver_all([(n, self._plugins[n]) for n in names], now(), together, sender=self,
                                              grace=0.0 if now() is Signal.KILL else self.STOP_GRACE_S)
+        unsecured = {r["name"] for r in objects if r.get("how") in ("late", "failed", "refused")}
         for name in names:
+            if name in unsecured:
+                continue
             plugin = self._plugins.get(name)
             if plugin is None:
                 continue
@@ -532,7 +535,7 @@ class App(Terminal):
         (closing if callable(closing) else self.stop)()
         return self._terminated or {"app": self.NAME, "signal": sig.value}
 
-    def signal_plugin(self, name: str, sig) -> dict:
+    def signal_plugin(self, name: str, sig, *, within: bool = True) -> dict:
         """One attached plugin told `sig` by this app (the one way a signal reaches a plugin: through its app), then let
         go; within its STOP_DEADLINE_S: past it, it is late and its trees are asked again (TERM) and left, never killed
         (1.88.4). KILL, asked for outright, kills its trees at once, but never what holds data."""
@@ -541,7 +544,9 @@ class App(Terminal):
         if plugin is None:
             raise LookupError(f"no plugin {name!r} is attached to {self.NAME}")
         deadline = lifecycle.deadline_in(lifecycle.stop_deadline(plugin))
-        out = lifecycle.deliver(plugin, sig, deadline, sender=self, name=name, within=True)
+        out = lifecycle.deliver(plugin, sig, deadline, sender=self, name=name, within=within)
+        if out["how"] in ("late", "failed", "refused"):
+            return out
         if sig is Signal.KILL:
             self._plugins.pop(name, None)
             self._lent.pop(name, None)

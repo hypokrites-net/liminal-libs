@@ -13,6 +13,8 @@ Run it with no sync going (the CLI takes the sync lock) and the chart app closed
 """
 from __future__ import annotations
 
+from .lifecycle import open_database
+
 import math
 import shutil
 import sqlite3
@@ -51,7 +53,7 @@ def split(path: Path, log=CURRENT, feeds_dir: Path | None = None, backup_dir: Pa
     feeds_dir = Path(feeds_dir) if feeds_dir else path.with_name("feeds")
     backup_dir = Path(backup_dir) if backup_dir else path.parent / "backups"
     old_ticks = path.with_name("ticks.db")
-    with closing(sqlite3.connect(str(path))) as conn:
+    with closing(open_database(sqlite3.connect, str(path))) as conn:
         left = old_layout(conn, path)
         if not left:
             log("nothing to move: every feed already has files of its own")
@@ -128,7 +130,7 @@ def _sources(conn: sqlite3.Connection, table: str) -> list[str]:
 def _backup(conn: sqlite3.Connection, name: str, dest: Path, log) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    with closing(sqlite3.connect(str(dest))) as target:
+    with closing(open_database(sqlite3.connect, str(dest))) as target:
         conn.backup(target, name=name)
         pages = target.execute("PRAGMA page_count").fetchone()[0]
         check = target.execute("PRAGMA quick_check").fetchone()[0]
@@ -139,7 +141,7 @@ def _backup(conn: sqlite3.Connection, name: str, dest: Path, log) -> None:
 
 
 def _create(target: Path, schema: str, ticks: bool) -> None:
-    with closing(sqlite3.connect(":memory:" if ticks else str(target))) as c:
+    with closing(open_database(sqlite3.connect, ":memory:" if ticks else str(target))) as c:
         if ticks:
             c.execute("ATTACH DATABASE ? AS ticks", (str(target),))
         c.executescript(schema)
@@ -168,7 +170,7 @@ def _copy(conn: sqlite3.Connection, target: Path, schema: str, table: str, origi
     if not _same(want, got) or check != "ok":
         raise SplitError(f"{label}: the copy differs from the original ({want} vs {got}, check {check}); "
                          "nothing removed")
-    with closing(sqlite3.connect(str(target))) as c:
+    with closing(open_database(sqlite3.connect, str(target))) as c:
         c.execute("PRAGMA journal_mode=WAL")
     log(f"{label}: {want[0]:,} rows copied and checked ({(time.perf_counter() - t0) * 1000:.1f} ms)")
     return want[0]

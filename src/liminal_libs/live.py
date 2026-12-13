@@ -156,9 +156,8 @@ REAP_SECONDS = 300.0  # how often the recorder looks for other recorder processe
 # lock at the same moment (a dead one's, taken over), the one that lost it has seen so and stopped,
 # rather than ending the one that holds it.
 FIRST_REAP_SECONDS = 2 * LOCK_CHECK_SECONDS
-# Trades held in memory while the database refuses writes (locked, full disk): past this many
-# bytes the oldest go, and the time they cover is no longer claimed as recorded (the sync
-# downloads it). A waiting trade is a dict of about TRADE_BYTES (its keys shared): some 110,000.
+# Bound accepted trades, including a batch being written. Producers wait for capacity.
+# A waiting trade is a dict of about TRADE_BYTES (its keys shared): some 110,000.
 MAX_BUFFERED_BYTES = 64 * 2**20
 TRADE_BYTES = 600
 # a recorder (not `live status`, `live stop`): `python -m liminal_charts live`, `liminal-charts live` (the console
@@ -294,6 +293,9 @@ class Recorder:
         if self.stock_keys is not None and stocks is not None:
             self.streams.append(stocks.stream(*self.stock_keys))
         self._lock = threading.Lock()
+        self._capacity = threading.Condition(self._lock)
+        self._pending = 0
+        self._sockets = {}
         self._buffer: dict[tuple[str, str], list[dict]] = defaultdict(list)
         self._since: dict[str, int] = {}  # source -> connected since (ms)
         self._heard: dict[str, int] = {}  # source -> last heard from (ms): a message or a keepalive answer
@@ -431,6 +433,10 @@ class Recorder:
             ws, connected_at = None, None
             try:
                 ws = self.connect(stream.url)
+                with self._lock:
+                    if self.stop.is_set():
+                        break
+                    self._sockets[stream.source] = ws
                 connected_at = time.monotonic()  # the server took the connection: a drop from here on can flap
                 for m in stream.subscribe(() if dynamic else self.coins):
                     ws.send(m)
@@ -453,6 +459,8 @@ class Recorder:
                         break
                     try:
                         raw = ws.recv()
+                        if self.stop.is_set():
+                            break
                     except socket.timeout:
                         if getattr(ws, "pongs", 0) != pongs:  # the server answered the last ping
                             pongs, misses = ws.pongs, 0
@@ -471,10 +479,9 @@ class Recorder:
                         with self._lock:
                             self._status[stream.source]["error"] = str(e)[:200]
                         continue
-                    if trades:
-                        with self._lock:
-                            for ticker, t in trades:
-                                self._buffer[(stream.source, ticker)].append(t)
+                    for ticker, trade in trades or ():
+                        if not self._accept(stream.source, ticker, trade):
+                            break
             except Exception as e:  # noqa: BLE001 - any error: down, logged, tried again (a dead thread stayed "connected")
                 if not isinstance(e, (OSError, ConnectionError, ValueError, KeyError)):
                     e = ConnectionError(f"{type(e).__name__}: {e}")
@@ -516,6 +523,8 @@ class Recorder:
                     backoff = min(MAX_BACKOFF, backoff * 2)
             finally:
                 if ws is not None:
+                    with self._lock:
+                        self._sockets.pop(stream.source, None)
                     try:
                         ws.close()
                     except OSError:
@@ -570,8 +579,6 @@ class Recorder:
         """Store the trades received since the last flush (and remove those withdrawn), enter the
         connected spans in the ledger, rebuild the affected bars, and beat the heartbeat. Returns
         trades stored."""
-        from .ticks import build_bars
-
         now_ms = now_ms or int(time.time() * 1000)
         with self._lock:
             batch, self._buffer = self._buffer, defaultdict(list)
@@ -579,37 +586,53 @@ class Recorder:
             heard = dict(self._heard)
             subs = {k: dict(v) for k, v in self._subs.items()}
         try:
-            return self._store(store, batch, since, heard, subs, now_ms)
+            stored = self._store(store, batch, since, heard, subs, now_ms)
         except Exception:
             with self._lock:  # kept for the next flush (a locked database, say), ahead of what came since
                 for key, trades in batch.items():
                     self._buffer[key][:0] = trades
-                self._shed()
             raise
+        with self._capacity:
+            self._pending = max(0, self._pending - sum(map(len, batch.values())))
+            self._capacity.notify_all()
+        return stored
 
-    def _shed(self) -> int:
-        """Past MAX_BUFFERED_BYTES of trades waiting (writes failing flush after flush), drop the oldest of
-        each pair in proportion, and move each stream's recorded-since past what was dropped: the
-        ledger then claims none of that time, and the sync downloads it. Called holding the lock.
-        Returns trades dropped."""
-        total, cap = sum(len(v) for v in self._buffer.values()), max(1, MAX_BUFFERED_BYTES // TRADE_BYTES)
-        if total <= cap:
-            return 0
-        excess, dropped, newest = total - cap, 0, {}
-        for (source, ticker), trades in sorted(self._buffer.items(), key=lambda kv: -len(kv[1])):
-            n = min(len(trades), -(-excess * len(trades) // total))  # this pair's share, rounded up
-            if n:
-                cut = trades[:n]
-                newest[source] = max(newest.get(source, 0), max(t["sip_timestamp"] for t in cut) // 1_000_000 + 1)
-                self._buffer[(source, ticker)] = trades[n:]
-                dropped += n
-        for source, ms in newest.items():
-            if source in self._since:
-                self._since[source] = max(self._since[source], ms)
-            self._status[source]["dropped"] = self._status[source].get("dropped", 0) + dropped
-        self.log(f"live: {dropped:,} trades dropped: the database refused writes for a while "
-                 f"(at most {cap:,}, {MAX_BUFFERED_BYTES // 2**20} MB, are held); that time is left for the sync to download")
-        return dropped
+    def _accept(self, source, ticker, trade):
+        with self._capacity:
+            while self._pending >= max(1, MAX_BUFFERED_BYTES // TRADE_BYTES) and not self.stop.is_set():
+                self._capacity.wait()
+            if self.stop.is_set():
+                return False
+            self._buffer[source, ticker].append(trade)
+            self._pending += 1
+            return True
+
+    def _finish(self, store, producers):
+        self.stop.set()
+        with self._capacity:
+            self._capacity.notify_all()
+            sockets = list(self._sockets.values())
+        for ws in sockets:
+            try:
+                ws.close()
+            except Exception as e:
+                self.log(f"live: receive close failed: {e}")
+        for thread in producers:
+            if thread is not None:
+                thread.join()
+        # Keep the store, claims and accepted trades until the write succeeds.
+        while True:
+            try:
+                self.flush(store)
+                break
+            except Exception as e:
+                self.log(f"live: final flush failed: {e}")
+                for source in list(self._pulls):
+                    self._end_pull(store, source, "cut", str(e))
+                if not self._buffer:
+                    raise
+                time.sleep(FLUSH_SECONDS)
+        self.end_pulls(store)
 
     def _store(self, store, batch, since, heard, subs, now_ms) -> int:
         from .ticks import build_bars
@@ -617,7 +640,8 @@ class Recorder:
         stored = 0
         streams = {s.source: s for s in self.streams}
         withdrawn: dict[tuple[str, str], list[int]] = {}  # the times (ns) of the stored trades taken out
-        self.end_pulls(store, before_ms=now_ms)  # the minutes that are over: closed and audited
+        if not self.stop.is_set():
+            self.end_pulls(store, before_ms=now_ms)
         for (source, ticker), trades in batch.items():
             standing, gone, taken = _settle(trades)
             if gone:  # first: a correction that keeps its trade's id must not go with the original
@@ -788,59 +812,59 @@ class Recorder:
     def run(self) -> None:
         from .storage import Store
 
-        threads = {s.source: self._start_stream(s) for s in self.streams}
-        restarts = {s.source: {"wait": RESTART_SECONDS, "at": None, "started": time.monotonic()} for s in self.streams}
-        # streams whose symbols change, or the poller of Blue Ocean's nights (it follows the charts)
-        follows = any(getattr(s, "dynamic", False) for s in self.streams) or self.boats is not None
-        boats, boats_at = self._start_boats(), time.monotonic()
-        pubs, pubs_at = self._start_publications(), time.monotonic()
-        # the one process that opens tick files in bars-only mode: it records the streams' trades
+        threads = {}
+        boats = pubs = None
         with Store(self.db_path, ticks=True) as store:
             self.settle_cache(store)
-            total, last_log, last_derive, last_want, last_lock = 0, time.time(), time.time(), 0.0, time.time()
-            last_audit = time.time()
-            next_reap = time.time() + FIRST_REAP_SECONDS
-            while True:
-                if self.locks and time.time() >= next_reap:  # the lock holder: one recorder, strictly
-                    next_reap = time.time() + REAP_SECONDS
-                    if self.holds_locks():  # one that lost its lock ends nobody: it stops (below)
-                        reap_strays(self.log)
-                if self.locks and time.time() - last_lock > LOCK_CHECK_SECONDS:
-                    last_lock = time.time()
-                    if not self.holds_locks():
-                        self.log("live: another recorder holds this one's lock now; stopping")
-                        self.stop.set()
-                try:
-                    self._supervise(threads, restarts, time.monotonic())  # a stream thread that ended: again
-                    if boats is not None and not boats.is_alive() and time.monotonic() - boats_at > MAX_BACKOFF:
-                        boats, boats_at = self._start_boats(), time.monotonic()  # the poller's thread ended: again
-                    if pubs is not None and not pubs.is_alive() and time.monotonic() - pubs_at > MAX_BACKOFF:
-                        pubs, pubs_at = self._start_publications(), time.monotonic()
-                    if follows and time.time() - last_want > WANT_SECONDS:
-                        now_ms = int(time.time() * 1000)
-                        self.set_wanted(wanted_stocks(store, now_ms, watchlists=not self.selected_only),
-                                        wanted_coins(store, now_ms, self.coins) if self.selected_only else None)
-                        last_want = time.time()
-                    if self.stop.wait(FLUSH_SECONDS):
-                        break
-                    total += self.flush(store)
-                    if time.time() - last_derive > DERIVE_SECONDS:
-                        self.derive_recorded(store)
-                        last_derive = time.time()
-                    if time.time() - last_audit > AUDIT_SECONDS:
-                        last_audit = time.time()
-                        self.audit_own(store)
-                except Exception as e:  # noqa: BLE001 - a locked database, say: logged, the trades kept, tried again
-                    self.log(f"live: {type(e).__name__}: {e}; trying again")
-                    self.stop.wait(FLUSH_SECONDS)
-                if time.time() - last_log > 600:
-                    self.log(f"live: {total:,} trades recorded in the last 10 min")
-                    total, last_log = 0, time.time()
             try:
-                self.flush(store)
-            except Exception as e:  # noqa: BLE001
-                self.log(f"live: the last flush failed: {e}")
-            self.end_pulls(store)  # (never raises: a pull the ledger could not be told of is recovered next start)
+                for stream in self.streams:
+                    threads[stream.source] = self._start_stream(stream)
+                restarts = {s.source: {"wait": RESTART_SECONDS, "at": None, "started": time.monotonic()} for s in self.streams}
+                # streams whose symbols change, or the poller of Blue Ocean's nights (it follows the charts)
+                follows = any(getattr(s, "dynamic", False) for s in self.streams) or self.boats is not None
+                boats, boats_at = self._start_boats(), time.monotonic()
+                pubs, pubs_at = self._start_publications(), time.monotonic()
+                total, last_log, last_derive, last_want, last_lock = 0, time.time(), time.time(), 0.0, time.time()
+                last_audit = time.time()
+                next_reap = time.time() + FIRST_REAP_SECONDS
+                while not self.stop.is_set():
+                    if self.locks and time.time() >= next_reap:  # the lock holder: one recorder, strictly
+                        next_reap = time.time() + REAP_SECONDS
+                        if self.holds_locks():  # one that lost its lock ends nobody: it stops (below)
+                            reap_strays(self.log)
+                    if self.locks and time.time() - last_lock > LOCK_CHECK_SECONDS:
+                        last_lock = time.time()
+                        if not self.holds_locks():
+                            self.log("live: another recorder holds this one's lock now; stopping")
+                            self.stop.set()
+                    try:
+                        self._supervise(threads, restarts, time.monotonic())  # a stream thread that ended: again
+                        if boats is not None and not boats.is_alive() and time.monotonic() - boats_at > MAX_BACKOFF:
+                            boats, boats_at = self._start_boats(), time.monotonic()  # the poller's thread ended: again
+                        if pubs is not None and not pubs.is_alive() and time.monotonic() - pubs_at > MAX_BACKOFF:
+                            pubs, pubs_at = self._start_publications(), time.monotonic()
+                        if follows and time.time() - last_want > WANT_SECONDS:
+                            now_ms = int(time.time() * 1000)
+                            self.set_wanted(wanted_stocks(store, now_ms, watchlists=not self.selected_only),
+                                            wanted_coins(store, now_ms, self.coins) if self.selected_only else None)
+                            last_want = time.time()
+                        if self.stop.wait(FLUSH_SECONDS):
+                            break
+                        total += self.flush(store)
+                        if time.time() - last_derive > DERIVE_SECONDS:
+                            self.derive_recorded(store)
+                            last_derive = time.time()
+                        if time.time() - last_audit > AUDIT_SECONDS:
+                            last_audit = time.time()
+                            self.audit_own(store)
+                    except Exception as e:  # noqa: BLE001 - a locked database, say: logged, the trades kept, tried again
+                        self.log(f"live: {type(e).__name__}: {e}; trying again")
+                        self.stop.wait(FLUSH_SECONDS)
+                    if time.time() - last_log > 600:
+                        self.log(f"live: {total:,} trades recorded in the last 10 min")
+                        total, last_log = 0, time.time()
+            finally:
+                self._finish(store, [*threads.values(), boats, pubs])
 
     def derive_recorded(self, store) -> int:
         """Build the frames above a minute for the symbols this recorder stored trades of since it

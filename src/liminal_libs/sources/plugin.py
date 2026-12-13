@@ -413,11 +413,10 @@ class Plugin(Terminal):
         from .. import logbook
 
         with logbook.use(self.log):  # 1.118.0 (the T43 review's M1): what it logs as it stops, its own records
-            if sig is lifecycle.Signal.TERM:
-                stopping = getattr(self, "app_stopping", None)
-                if callable(stopping):
-                    stopping()
-                    stopped = True
+            stopping = getattr(self, "app_stopping", None)
+            if callable(stopping):
+                stopping()
+                stopped = True
             ended = lifecycle.end_owned(self.name, sig, deadline)
         return {"name": self.name, "signal": sig.value, "stopped": stopped, "processes": ended}
 
