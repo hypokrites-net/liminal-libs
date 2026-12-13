@@ -33,6 +33,12 @@ T82d follows up on the clean-stop contract.
 - Preserve systemd stop signals, check for escalation before writing overrides, and clean up when no job was submitted. Clear holds after unregister.
 - Quarantine unreadable pending trades, defer busy writes and rebuild only affected minutes during replay.
 
+T82e tightens the clean-stop rules.
+
+- Preserve live ledger markers across library versions. Reclaim only an exact local leftover or a confirmed stale identity.
+- Refuse systemd stop hooks and modes other than control-group before writing overrides. Check cgroup membership before reporting a drained guest.
+- Raise SignalRefused when a holder rejects kill or Windows terminate. Fix the drain fake's SyntaxWarning.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.

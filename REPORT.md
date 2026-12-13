@@ -1,4 +1,4 @@
-BASE=fed4a3ed7e123a5012d47609ff49ca35a16f86a1
+BASE=d9e3533f036a4d54aa83c560fdf6d7761e635bac
 
 # T82b clean-stop review for liminal-libs 1.123.0
 
@@ -296,7 +296,7 @@ After successful launch, the holder's returned Popen refuses and logs direct kil
 
 ### rest-3
 
-Only writers holding the same OS lock create the exact PID, birth and thread-time token. Any process holding that lock can reclaim such a leftover. Older live markers still block. See `test_foreign_current_marker_reclaimed_under_os_lock` and `test_live_marker_times_out_without_stealing`.
+T82d treated three-part tokens as abandoned under the OS lock. T82e corrects this assumption because main writes the same tokens without the guard.
 
 ### new-bugs-unregister-after-failed-drain-keeps-holds
 
@@ -304,7 +304,7 @@ Uninstall clears both hold maps after successful unregister, including when the 
 
 ### Caller changes
 
-In `store/src/liminal_integrator/fetcher.py:825-835`, T91 should remove the redundant force call at line 831 and report the shutdown result, including survivors. At line 1006 declare writers explicitly. Libs controls its returned holder handle, while the app owns which work it schedules and how it handles a survivor. A launcher confining the writer must allow safe breakaway before that writer can run. No application files were changed.
+In `store/src/liminal_integrator/fetcher.py:825-835`, T91 should remove the redundant force call at line 831 and report the shutdown result, including survivors. If a direct call remains, catch `lifecycle.SignalRefused`, report the child as left, and retain the handle until exit. Do not record it as killed or call `_forget_child` on refusal. At line 1006 declare writers explicitly. Libs controls its returned holder handle, while the app owns which work it schedules and how it handles a survivor. A launcher confining the writer must allow safe breakaway before that writer can run. No application files were changed.
 
 ### Undo checks
 
@@ -332,3 +332,32 @@ The isolated full run took 263.84 seconds. It was not green. Socket binds and na
 I reran 48 selected cases against an export of fed4a3e source with the same final guard and temporary directory setup. All 36 failures and 4 errors matched the final run by test ID and result category. The other eight passed. This comparison covers those cases only. An unrestricted full run remains for Claude.
 
 The three undo checks failed as expected. A second set of nine changes reversed together produced 11 expected failing cases, including both helper owners and both integrator commands. All 15 finding headings and 25 test references were checked, and git diff --check passed.
+
+## T82e clean-stop rules for 1.123.0
+
+1. Ledger writers wait for live main-format markers. An empty or unidentifiable marker stays in place on timeout. Only the same process's exact abandoned token, a missing PID or a confirmed birth mismatch permits reclamation.
+2. The WSL drain refuses any ExecStopPre, ExecStop or ExecStopPost before writing drop-ins and checks again after reload. It names the unit and suggests stopping it inside the guest first.
+3. Only control-group passes the KillMode check. For inactive or failed units with no pending job, a reported ControlGroup must have readable, empty cgroup.procs. A populated or unreadable group keeps the unit in the poll and produces a left report on timeout. The fake models both a released group and an existing group with process IDs.
+4. Holder kill and Windows terminate log and raise `lifecycle.SignalRefused`. T91 must keep surviving children tracked as described in the integrator note above. No app code changed.
+5. The drain fake returns after the EXIT trap. A failing trap can no longer hide a script assertion. The SyntaxWarning check is compilation with `-W error::SyntaxWarning` on Python versions that emit it.
+
+### Undo checks
+
+1. In `lifecycle.py`, allow `re.fullmatch(r"\d+ (?:\d+|None) \d+-\d+", said or "")` as an additional reason to unlink in `Ledger._held`. This fails `tests/test_clean_stop_contract.py::test_live_main_marker_blocks_until_release`.
+2. In `machines/wsl.py`, remove `$stop` from `$pre$stop$post`. This fails `tests/test_wsl_drain.py::test_any_stop_hook_refused_before_drop_ins[ExecStop]`.
+3. In the same check remove `[ "$mode" != control-group ] ||`. This fails all four `test_only_control_group_before_drop_ins` cases. Separately, changing the group test from `-n` to `-z` fails both `test_terminal_unit_with_survivors_is_left` cases.
+
+Verified these reversals in a separate source copy. Removing the SignalRefused raise also failed both integrator handle cases.
+
+### Checks and handoff
+
+| Full suite | Passed | Skipped | Failed | Warnings |
+| --- | ---: | ---: | ---: | ---: |
+| Claude's T82d run | 4,714 | 17 | 0 | 1 |
+| T82e | 4,715 | 20 | 0 | 0 |
+
+Ran `python -m pytest -q -W error::SyntaxWarning` in 231.42 seconds with bundled Python 3.12, src first on PYTHONPATH, existing development packages and a temporary startup guard blocking subprocess creation. System Python was inaccessible. No real WSL was used. Test discovery differed from Claude's environment. The drain file grew from 16 to 27 cases, while total cases across the two runs increased by four. The seven-case difference has not been attributed.
+
+All 175 tests in the three edited test files passed. The combined undo run produced 12 expected failures, including the failed trap and unreadable cgroup cases. `git diff --check` passed.
+
+The shared worktree index was read-only and the escalation request failed. Commits and patches use a private copy of `codex/T82e-clean-stop-rules` at the requested base under `target/private`. The original worktree retains the same edits. Apply the patches in `target/T82e-handoff/` once to a clean d9e3533 base.
