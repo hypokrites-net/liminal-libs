@@ -32,6 +32,9 @@ class DemoApp(App):
             return 201, {"got": body}, [("Set-Cookie", "demo=1; Path=/")]
         if path == "/api/refuse":
             raise Refused(418, "no")
+        if path == "/api/asked":  # R230: a refusal that names its second confirmation keeps it in the answer
+            from liminal_libs.apps.databases import Asked
+            raise Asked(400, "off this machine", "accept_remote")
         if path == "/api/boom":
             raise RuntimeError("a secret the page must not see")
         if path == "/api/odd":
@@ -401,6 +404,8 @@ def test_an_app_serves_its_page_the_librarys_files_its_tray_and_its_routes(demo)
     assert _send(port, "POST", "/other", None, {web.WRITE_HEADER: "1"})[0] == 404
     status, body, _ = _get(port, "/api/refuse")
     assert status == 418 and json.loads(body) == {"error": "no"}
+    status, body, _ = _get(port, "/api/asked")
+    assert status == 400 and json.loads(body) == {"error": "off this machine", "accept": "accept_remote"}
     status, body, _ = _get(port, "/api/boom")
     assert status == 500 and b"secret" not in body and any("GET /api/boom failed: RuntimeError" in m for m in lines)
     status, body, _ = _get(port, "/api/odd")  # an answer that is not (status, data): said the same way (1.61.2)

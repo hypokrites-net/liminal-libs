@@ -1195,8 +1195,8 @@ def make_handler(app: App):
                 with as_user(app.user_login(self)):
                     status, data, *rest = app.api(self, method, parts.path, query, body)
                 headers = rest[0] if rest else None
-            except Refused as e:
-                status, data = e.status, {"error": e.reason}
+            except Refused as e:  # one that names its second confirmation (databases.Asked) keeps it
+                status, data = e.status, e.answer() if callable(getattr(e, "answer", None)) else {"error": e.reason}
             except asking.AskRefused as e:
                 status, data = e.status, {"error": e.words}
             except Exception as e:  # noqa: BLE001 - the app's fault, logged there; the page gets no detail
