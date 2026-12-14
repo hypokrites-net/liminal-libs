@@ -45,6 +45,12 @@ T82f fixes ledger marker recovery and shutdown reporting.
 - Raise `HolderForceRefused` on holder kill and Windows terminate so callers can distinguish refusal from an OS error.
 - Check the unified cgroup mount on hybrid WSL guests and report unsupported v1 layouts promptly.
 
+T82g (patch) fixes three ledger marker flaws from the T82f review.
+
+- Record a marker as this process's leftover only when the file holds the full mark. Empty and partial marks fall to the age rule.
+- After a failed marker write, remove the lock file only when it is still the file this hold created.
+- Treat an empty marker whose mtime is ahead of the clock as stale, so a clock set back cannot stall the ledger.
+
 ## 1.122.0 (2026-12-12)
 
 T125d extends the [D61 guards](docs/hosted.md) to AI hooks.
