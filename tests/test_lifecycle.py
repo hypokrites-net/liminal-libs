@@ -469,6 +469,31 @@ def test_an_empty_marker_with_a_future_mtime_is_reclaimed(tmp_path):
     assert ledger.error == "" and not lock.exists() and [r.pid for r in ledger._read()] == [7101]
 
 
+def test_a_failed_marker_write_whose_cleanup_fails_is_not_kept_as_a_leftover(tmp_path, monkeypatch):
+    """T82g (T82f finding 1): an empty or partial marker is never recorded as this process's own leftover."""
+    path = tmp_path / "processes" / "here.json"
+    lock = path.with_name("here.json.lock")
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(lifecycle, "_left_markers", {})
+    ledger = lifecycle.Ledger(path, FakeTable([Proc(ME, 1, "x", "me", 5)]), sleep=lambda s: None)
+
+    def fdopen(fd, *a, **k):
+        raise OSError("no stream")
+    monkeypatch.setattr(lifecycle.os, "fdopen", fdopen)
+    real_unlink = type(lock).unlink
+
+    def unlink(self, *a, **k):
+        if self == lock:
+            raise PermissionError("busy")
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(type(lock), "unlink", unlink)
+    with pytest.raises(OSError, match="no stream"):
+        with ledger._held():
+            pass
+    assert lock.exists() and lock.read_text() == ""
+    assert lock not in lifecycle._left_markers
+
+
 def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     class Child:
         pid, _handle = 8001, 77

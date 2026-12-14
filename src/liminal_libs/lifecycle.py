@@ -767,6 +767,7 @@ class Ledger:
                     else:
                         self._sleep(0.02)
             published = completed = False
+            full = mark
             try:
                 try:
                     marker = os.fdopen(fd, "w")
@@ -792,7 +793,9 @@ class Ledger:
                         if attempt < 4:
                             self._sleep(0.02)
                             continue
-                        _left_markers[lock] = (me, mark)
+                        # T82g: only a full mark is ours to reclaim later; a partial one falls to the age rule.
+                        if _said(lock) == full:
+                            _left_markers[lock] = (me, full)
                         if completed:
                             raise
                     else:
