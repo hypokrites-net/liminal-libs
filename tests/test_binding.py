@@ -490,3 +490,37 @@ def test_an_orders_idempotency_key_is_passed_on_to_the_bound_app(monkeypatch):
     assert sent["path"] == "/v1/orders" and sent["to"] == ("127.0.0.1", 8785) and page.status == 201
     assert sent["headers"]["Idempotency-Key"] == "desk-pv1-abc"
     assert "X-Not-Passed" not in sent["headers"]
+
+
+def test_a_path_http_client_refuses_is_answered_503_and_the_connection_closed(monkeypatch):
+    """R145: InvalidURL (a control character in the path) and other HTTPException errors are not OSError: they
+    escaped forward() with no answer to the page and the connection left open. No socket: a stand-in connect."""
+    import http.client
+    import io
+    from email.message import Message
+
+    closed = []
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = type("Sock", (), {"settimeout": lambda s, t: None, "close": lambda s: closed.append(1),
+                                          "sendall": lambda s, d: None})()
+
+    class Page:
+        def __init__(self):
+            self.headers = Message()
+            self.rfile, self.wfile, self.status = io.BytesIO(b""), io.BytesIO(), None
+
+        def send_response(self, status, *_):
+            self.status = status
+
+        def send_header(self, *_):
+            pass
+
+        def end_headers(self):
+            pass
+
+    monkeypatch.setattr(binding_mod.http.client, "HTTPConnection", Connection)
+    page = Page()
+    forward(page, "GET", "http://127.0.0.1:8775", "/a\x7fb")
+    assert page.status == 503 and closed

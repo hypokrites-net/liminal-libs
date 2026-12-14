@@ -160,7 +160,7 @@ def forward(handler, method: str, url: str, path: str, *, cookie_path: str | Non
         conn.sock.settimeout(None)  # then as long as the answer takes: an event stream stays open
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-    except (OSError, egress.UnsafeURL):
+    except (OSError, http.client.HTTPException, egress.UnsafeURL):  # InvalidURL, BadStatusLine: no answer either
         conn.close()
         return web.send_json(handler, {"error": unavailable}, HTTPStatus.SERVICE_UNAVAILABLE)
     try:
