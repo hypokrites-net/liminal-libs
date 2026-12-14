@@ -8,6 +8,7 @@ import base64
 import hashlib
 import io
 import math
+import os
 import sys
 import zipfile
 
@@ -301,3 +302,21 @@ def test_a_package_loaded_by_this_process_is_marked_removed_and_never_loaded_aga
         sys.modules.pop(name)  # the stand-in loaded here, gone for good (the start's own sgp4, if any, comes back)
     S.SkyView(view.index, view.package, data_dir=view.data_dir)  # the next start: swept
     assert not into.exists()
+
+
+def test_a_package_in_use_is_kept_whole_when_the_new_copy_cannot_go_in(tmp_path, monkeypatch):
+    """R135: the old folder was deleted first (in part, a file in use kept), then the new copy failed to go in:
+    nothing was left that imports. Now the old one is moved aside whole and put back."""
+    into = tmp_path / "packages" / "sgp4-2.27"
+    S.unpack_wheel(io.BytesIO(wheel(PACKAGE)), into)
+    real = os.replace
+
+    def replace(src, dst):
+        if str(src).endswith(".part"):
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(S.os, "replace", replace)
+    with pytest.raises(PackageError):
+        S.unpack_wheel(io.BytesIO(wheel(PACKAGE)), into)
+    assert (into / "sgp4" / "api.py").is_file() and not (tmp_path / "packages" / "sgp4-2.27.part").exists()

@@ -337,8 +337,19 @@ def unpack_wheel(wheel, into, *, most: int = 16 << 20) -> Path:
             target = temp.joinpath(*parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-        shutil.rmtree(into, ignore_errors=True)
-        os.replace(temp, into)
+        # the old folder moved aside whole first (a file of it in use refuses the move, and nothing of it is lost),
+        # the new one put in its place, and only then the old one deleted; put back when the new one cannot go in
+        old = into.with_name(into.name + ".old")
+        shutil.rmtree(old, ignore_errors=True)
+        if into.exists():
+            os.replace(into, old)
+        try:
+            os.replace(temp, into)
+        except OSError:
+            if old.exists():
+                os.replace(old, into)
+            raise
+        shutil.rmtree(old, ignore_errors=True)
     except OSError as e:
         shutil.rmtree(temp, ignore_errors=True)
         raise PackageError(f"the package could not be put in {into}: {e}") from None
