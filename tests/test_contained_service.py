@@ -221,6 +221,18 @@ def test_an_install_runs_keeps_its_placement_and_waits_for_its_software(world, s
     assert '"JENKINS_SERVICES"' not in end["said"] and world.login.env["JENKINS_SERVICES"]
 
 
+def test_a_renamed_service_is_where_its_api_is_asked_never_none(svc, monkeypatch):
+    """R222: a service placed under another name than the default is found, so a plugin never takes "" for no local
+    service and sends its token to its public default host."""
+    placed = {"scm": {"here": {"web": "http://127.0.0.1:9000"}}, "zz": {"here": {"web": "http://127.0.0.1:9100"}}}
+    monkeypatch.setattr(svc, "placements", lambda: placed)
+    assert svc.address() == "http://127.0.0.1:9000" and svc.address(name="zz") == "http://127.0.0.1:9100"
+    assert svc.address({"ports": []}) == "http://127.0.0.1:9000"  # an exposed one whose ports are not said: its placement
+    placed["ci"] = {"here": {"web": "http://127.0.0.1:8080"}}
+    assert svc.address() == "http://127.0.0.1:8080"  # the default-named one first
+    assert svc.address(name="none") == ""
+
+
 def test_a_software_that_does_not_answer_is_said_and_waited_for_no_longer_than_ready_s(world, svc):
     svc.up[0] = False
     end = installed(world)

@@ -236,9 +236,11 @@ class ContainedService(MachinePlugin):
             return part.ports[0].name if part is not None and part.ports else ""
         return ""
 
-    def address(self, hosted: Mapping | None = None) -> str:
+    def address(self, hosted: Mapping | None = None, name: str | None = None) -> str:
         """Where its own API is asked: its web port (web_port) at its here, else its placement's first port's (""
-        when nothing is placed). A subclass's URL setting wins over this."""
+        when nothing is placed). A subclass's URL setting wins over this. The placement is `name`'s when given, else the
+        default-named one's, else (R222) any other placed service's: a renamed service is never taken for none, which
+        would send a plugin's token to its public default host instead."""
         named = self.web_port()
         if hosted:
             ports = [p for p in hosted.get("ports") or [] if isinstance(p, Mapping) and p.get("here")]
@@ -246,13 +248,19 @@ class ContainedService(MachinePlugin):
                 ports = [p for p in ports if p.get("name") == named]
             if ports:
                 return str(ports[0]["here"])
-        placed = self.placement()
-        here = (placed or {}).get("here") or {}
-        if not isinstance(here, Mapping):
-            return ""
-        if named:
-            return str(here.get(named) or "")
-        return str(next(iter(here.values()), ""))
+        placements = self.placements()
+        if name:
+            rows = [placements.get(name)]
+        else:
+            rows = [placements.get(self.SERVICE)] + [row for n, row in sorted(placements.items()) if n != self.SERVICE]
+        for placed in rows:
+            here = (placed or {}).get("here") or {}
+            if not isinstance(here, Mapping):
+                continue
+            got = here.get(named) if named else next(iter(here.values()), "")
+            if got:
+                return str(got)
+        return ""
 
     # -- small parts ----------------------------------------------------------------------------------------------------
     @property
