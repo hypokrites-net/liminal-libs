@@ -450,3 +450,44 @@ def test_unregister_unknown_state_only_when_independently_idle(monkeypatch):
     monkeypatch.setattr(w, "own", Mock(side_effect=["Ubuntu\nOther", "Other", "removed"]))
     assert w.unregister("Ubuntu") == "removed"
     w.own.assert_called_with("--unregister", "Ubuntu", timeout=600)
+
+
+def test_a_silent_streamed_command_past_its_timeout_is_given_up(monkeypatch):
+    """R34: the loop read the pipe on its own thread of control, so a command that printed nothing and did not end
+    (its tree asked to end, not forced) left read() blocked for good and the timeout was never raised. No process:
+    a stand-in whose output never comes."""
+    import threading
+
+    never = threading.Event()
+
+    class Out:
+        def read(self, n):
+            never.wait()
+            return b""
+
+    class Proc:
+        pid, returncode, stdout, stdin = 4242, None, Out(), None
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            never.wait()
+
+    monkeypatch.setattr(wsl_mod.subprocess, "Popen", lambda *a, **k: Proc())
+    monkeypatch.setattr(wsl_mod.proctree, "kill_tree", lambda proc, *a, **k: False)
+    w = Wsl(runner=None)
+    w.STREAM_POLL_S = 0.05
+    got = []
+
+    def call():
+        try:
+            w._stream(["wsl", "-d", "x"], 0.2, None, lambda text: None)
+        except WslError as e:
+            got.append(str(e))
+
+    t = threading.Thread(target=call, daemon=True)
+    t.start()
+    t.join(5)
+    never.set()
+    assert got and "took more than" in got[0] and "still running as pid 4242" in got[0]

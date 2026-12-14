@@ -34,6 +34,7 @@ from __future__ import annotations
 import codecs
 import os
 import platform as py_platform
+import queue
 import re
 import shlex
 import shutil
@@ -447,6 +448,8 @@ class Wsl:
             raise WslError(f"wsl could not run: {e}") from None
         return done.returncode, done.stdout or b"", done.stderr or b""
 
+    STREAM_POLL_S = 0.5
+
     def _stream(self, args: list[str], timeout: float, stdin: str | None, out) -> tuple[int, bytes, bytes]:
         # wsl's own words in UTF-8, as the commands inside print theirs; no LIMINAL_* name inherited (the review of 2026-11-21, item 26)
         env = dict(command_env(), WSL_UTF8="1")
@@ -468,9 +471,27 @@ class Wsl:
         timer.daemon = True
         timer.start()
         decode, got = codecs.getincrementaldecoder("utf-8")("replace"), bytearray()
+        # read on a thread of its own: a command silent past its timeout (or a child holding the pipe open) left this
+        # loop blocked in read() for good, the timeout never raised
+        chunks: queue.Queue = queue.Queue()
+
+        def pump():
+            try:
+                while chunk := proc.stdout.read(4096):
+                    chunks.put(chunk)
+            except (OSError, ValueError):
+                pass
+            chunks.put(b"")
+
+        threading.Thread(target=pump, daemon=True, name="wsl-stream").start()
         try:
             while True:
-                chunk = proc.stdout.read(4096)
+                try:
+                    chunk = chunks.get(timeout=self.STREAM_POLL_S)
+                except queue.Empty:
+                    if killed.is_set():
+                        break  # silent past its timeout: no longer read
+                    continue
                 if not chunk:
                     break
                 got += chunk
