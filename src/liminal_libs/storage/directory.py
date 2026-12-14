@@ -75,6 +75,9 @@ class DirectoryStore:
     # A refresh that would retire more than this share of a kind's active listings is taken for a
     # bad answer (a venue missing from the reply), not a wave of delistings: nothing is retired.
     MAX_RETIRED_SHARE = 0.05
+    # ... but a single listing gone is always believed: under 20 listings of a kind one delisting
+    # is already more than the share, and nothing would ever be retired there.
+    RETIRED_ALWAYS = 1
 
     def update_directory(self, source: str, kind: str, rows: Iterable[dict], today: date) -> dict[str, list]:
         """The complete active listing of one kind (stock | future): listings are added or updated,
@@ -106,7 +109,7 @@ class DirectoryStore:
                 out["reassigned"].append(t)
                 events.append((t, "reassigned", f"{name or ''} {figi} -> {r.get('name') or ''} {r['figi']}"))
         gone = sorted(active - set(rows))
-        if active and len(gone) > self.MAX_RETIRED_SHARE * len(active):
+        if active and len(gone) > max(self.MAX_RETIRED_SHARE * len(active), self.RETIRED_ALWAYS):
             out["suspect"], gone = True, []
         out["retired"] = gone
         events += [(t, "retired", before[t][2] or "") for t in gone]
