@@ -33,7 +33,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -98,8 +98,12 @@ def available() -> bool:
     return True
 
 
+# Arithmetic from 1970: datetime.fromtimestamp refuses a negative time on Windows up to Python 3.14.
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
 def month_of(ms: int) -> str:
-    d = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    d = EPOCH + timedelta(milliseconds=ms)
     return f"{d.year:04d}-{d.month:02d}"
 
 

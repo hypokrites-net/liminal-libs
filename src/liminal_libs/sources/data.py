@@ -292,7 +292,8 @@ def _ms(moment, zone=ET) -> int:
 
 
 def _dt(ms: int) -> datetime:
-    return datetime.fromtimestamp(ms / 1000, timezone.utc)
+    # arithmetic from 1970: fromtimestamp refuses a negative time on Windows up to Python 3.14
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=ms)
 
 
 def _runs(slots: np.ndarray, mask: np.ndarray, step: int) -> tuple[tuple[int, int, int], ...]:

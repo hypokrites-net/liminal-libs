@@ -1822,7 +1822,8 @@ class FeedStore:
                 "SELECT ts, close FROM bars WHERE ticker=? AND timespan='day' AND multiplier=1 "
                 "ORDER BY ts DESC LIMIT 2", (t.upper(),)).fetchall()
             if len(rows) == 2 and rows[0][1] and rows[1][1]:
-                day = datetime.fromtimestamp(rows[0][0] / 1000, timezone.utc).date().isoformat()
+                day = (datetime(1970, 1, 1, tzinfo=timezone.utc)
+                       + timedelta(milliseconds=rows[0][0])).date().isoformat()
                 out[t] = {"day": day, "close": rows[0][1], "prevClose": rows[1][1],
                           "changePct": (rows[0][1] / rows[1][1] - 1) * 100}
         return out
