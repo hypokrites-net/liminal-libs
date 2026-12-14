@@ -71,7 +71,11 @@ class Store(ProvenanceStore, AdminStore, FeedStore, PrunedStore, DatasetStore, D
         self._writes = 0
         self.rows_saved = 0  # bars and trades a feed sent, stored by this instance (a run's count)
         self._cache: dict = {}
-        self._scan_feeds()
+        try:
+            self._scan_feeds()
+        except BaseException:  # a feed's file behind, corrupt or busy: nothing opened here left open (R127)
+            self.close()
+            raise
 
     def reader(self) -> "Store":
         """Another store on the same files, with connections of its own: SQLite's WAL lets it read

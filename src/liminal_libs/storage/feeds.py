@@ -770,13 +770,13 @@ class _Feed:
         try:
             with owners_layout(self.conn, self.path):  # (a file on another system's drive is never altered here)
                 self._layout(name)
-        except Behind:
+            seal(self.conn)  # read-only (LIMINAL_READONLY): no write from here on
+            self.ticks = False
+            self._lock = threading.Lock()
+            self.has_ticks()
+        except BaseException:  # behind, corrupt or busy: the connection is not left open (R127)
             self.conn.close()
             raise
-        seal(self.conn)  # read-only (LIMINAL_READONLY): no write from here on
-        self.ticks = False
-        self._lock = threading.Lock()
-        self.has_ticks()
 
     def _layout(self, name: str) -> None:
         """The file's tables and triggers as this software has them: made in a new file, an older file upgraded."""
