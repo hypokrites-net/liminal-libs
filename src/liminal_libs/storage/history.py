@@ -265,6 +265,9 @@ class Copied:
     kept: bool  # entered in the manifest (False: written in SQLite while copied; tried again later)
 
 
+WRITE_MARGIN_MS = 60_000  # a write's stored_at may be taken this much before the moment it is checked against
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -332,9 +335,12 @@ def _checksum(n: int, tsmod: int, volume: float) -> str:
 
 def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
                   spans: list[tuple[str, str, str, int, int, int]] | None = None, now_ms: int | None = None,
-                  code: str = "", stop: Callable[[], bool] | None = None) -> Copied | None:
+                  code: str = "", stop: Callable[[], bool] | None = None,
+                  spans_at: int | None = None) -> Copied | None:
     """Copy one month of a feed's bars into a new DuckDB file and enter it in the manifest, if
     nothing was written in it meanwhile (else the file is removed and it is tried again later).
+    `spans_at`: when the given `spans` were read; a write since then (or since the copy began, the
+    earlier of the two, less WRITE_MARGIN_MS) is one the copy may have missed (R1).
     None if `stop` asked to end before it was done (nothing kept)."""
     import duckdb
 
@@ -342,7 +348,10 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
     started = _now_ms() if now_ms is None else now_ms
     t0 = time.perf_counter()  # the copy's time, in fine steps (libs 1.115.0)
     lo, hi = bounds(month)
-    spans = series_spans(conn) if spans is None else spans
+    if spans is None:
+        spans, spans_at = series_spans(conn), started
+    # a write whose stored_at was taken a little before (another process's clock, a transaction's length)
+    since = min(started, started if spans_at is None else spans_at) - WRITE_MARGIN_MS
     dest = folder / feed
     dest.mkdir(parents=True, exist_ok=True)
     versions = [p.name.split(".")[1] for p in dest.glob(f"{month}.*.duckdb*")]
@@ -396,7 +405,7 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
     size = part.stat().st_size
     with write_transaction(conn):  # nothing written in the month since the copy began: entered at once
         changed = conn.execute("SELECT 1 FROM changes WHERE minute >= ? AND lo < ? AND hi >= ? LIMIT 1",
-                               (started // 60_000, hi, lo)).fetchone() is not None
+                               (since // 60_000, hi, lo)).fetchone() is not None
         if not changed:
             os.replace(part, dest / name)
             conn.execute("INSERT OR REPLACE INTO history (month, lo_ms, hi_ms, file, bars, built, checksum, bytes, "
@@ -456,12 +465,13 @@ def run(feeds: dict[str, sqlite3.Connection], folder: Path, log: Callable[[str],
         tidy(conn, folder, feed)
         if time.monotonic() - t0 > budget_s or (stop is not None and stop()):
             break
+        spans_at = _now_ms()  # the real time of the read, as archive_month's own start is
         spans = series_spans(conn)
         months = due(conn, now_ms, spans)[:months_per_feed]
         for m in months:
             if time.monotonic() - t0 > budget_s or (stop is not None and stop()):
                 break
-            got = archive_month(conn, folder, feed, m, spans, code=code, stop=stop)
+            got = archive_month(conn, folder, feed, m, spans, code=code, stop=stop, spans_at=spans_at)
             if got is None:
                 break
             done.append((feed, got))
