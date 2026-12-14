@@ -57,7 +57,7 @@ STEPS = ("enable", "exposure", "rules")
 DIRECTIONS = ("in", "out")
 ACTIONS = ("allow", "block")
 PROTOCOLS = ("tcp", "udp", "any")
-NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}\Z")
 LOOPBACK = ("127.0.0.1", "::1", "localhost")
 APP_PORTS = (  # the framework's own pages: (the app, the variable moving it, its default port)
     ("charts", "LIMINAL_CHARTS_PORT", 8765),
@@ -205,7 +205,8 @@ def service_rules(scope=None) -> list[Rule]:
     ports = tuple(sorted({p for spec in svc.ports if (p := host_port(spec)) is not None}))
     if not ports:
         return []
-    name = ("mail-" + scope.name.replace(".", "-"))[:48].rstrip("-")
+    # a domain may hold what a rule's name cannot (an underscore, a non-ASCII letter): a dash for each
+    name = ("mail-" + re.sub(r"[^a-z0-9-]", "-", scope.name.lower()))[:48].rstrip("-")
     return [Rule(name, ports=ports, protocol="tcp", detail=f"the mail server container {svc.name} for {scope.domain}")]
 
 

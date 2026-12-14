@@ -42,7 +42,7 @@ LABEL = "label:"  # a label's group id in a table: label:Games
 MAX_LABELS = 30
 MAX_LABEL = 40  # characters in a label's name
 MAX_KEPT = 30000  # characters of the value kept: an environment variable holds 32,767
-KEY = re.compile(r"^[0-9a-f]{10}$")
+KEY = re.compile(r"^[0-9a-f]{10}\Z")
 MOVE_HOOK = "move_rules"
 
 

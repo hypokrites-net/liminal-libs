@@ -61,7 +61,7 @@ from .plugin import MachinePlugin
 
 PROTOCOL = "protocol"  # its group under the platform's AI heading (liminal-platform 0.34.0 draws it as Protocols)
 RPC_HOOK = "rpc"  # the hook the platform's route hands a request to whole: never asked by name
-NAME = re.compile(r"^[a-z0-9]{1,24}$")  # an agent's name: no hyphen (a pair's name turns "-" into "_")
+NAME = re.compile(r"^[a-z0-9]{1,24}\Z")  # an agent's name: no hyphen (a pair's name turns "-" into "_")
 RESERVED = ("platform", "mcp", "liminal", "page")  # names no agent takes
 MAX_CLIENTS = 16  # agents at most
 MAX_GRANTS = 160  # grants of one agent at most
@@ -99,7 +99,7 @@ KINDS = ("read", "change", "ask", "stream")  # a call's class in the platform's 
 # program the harness's tool starts and speaks to over its standard input and output; "http", the platform's route
 WIRES = ("stdio", "http")
 WIRE_WORDS = {"stdio": "stdio (its bridge)", "http": "http (the platform's route)"}
-DIGEST = re.compile(r"^[0-9a-f]{64}$")
+DIGEST = re.compile(r"^[0-9a-f]{64}\Z")
 # characters that draw nothing yet are characters all the same: shown as their code points (visible)
 UNSEEN = frozenset({0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x180F, 0x3164, 0xFFA0,
                     *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)})

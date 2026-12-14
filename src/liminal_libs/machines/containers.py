@@ -85,11 +85,11 @@ EXCLUDED = "excluded_ports"  # {"ranges": [[low, high], ...]}: the port ranges t
 # container plugin whose runtime runs one: ContainerHost.RUN_HOOKS)
 HOSTED_RUN = "hosted_run"
 
-NAME = re.compile(r"^[a-z][a-z0-9-]{0,15}$")  # an owner's, a service's, a port's name
+NAME = re.compile(r"^[a-z][a-z0-9-]{0,15}\Z")  # an owner's, a service's, a port's name
 PART = re.compile(r"^[a-z][a-z0-9-]{0,11}$")  # a part's, a volume's, a readable's
 VARIABLE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 ENV = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 REF = re.compile(r"^(?:[a-z0-9](?:[a-z0-9.-]{0,252}[a-z0-9])?(?::[0-9]{1,5})?/)?[a-z0-9]+(?:[._/-][a-z0-9]+)*"
                  r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$")
 PLATFORM = re.compile(r"^(linux|windows)/[a-z0-9]+(?:/[a-z0-9]+)?$")

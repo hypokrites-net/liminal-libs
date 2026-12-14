@@ -86,7 +86,7 @@ HIDE_MIN = 4  # a secret this long is looked for inside other text; a shorter on
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 PLACEHOLDER = "<the key kept for it>"  # what `shown` writes where a secret's value would be: its user types it
 MARK = PLACEHOLDER.encode("utf-8")  # the same in a child's log
-PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")  # a variable's name both shells write as it is
+PLAIN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")  # a variable's name both shells write as it is
 TERM = signal.SIGTERM
 KILL = getattr(signal, "SIGKILL", 9)  # (Windows has no such name)
 # The real Popen class, for isinstance alone (what it made is a process of this system, told by its number). It is

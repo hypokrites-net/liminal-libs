@@ -85,7 +85,7 @@ SAID = 300  # characters of a line in an error's words
 WHOLE_LOG = "A complete log of this run"  # npm's last line on a failure: never its words
 # a package's name on the registry (name, or @scope/name, as npm's rules have it for a new one), its exact version
 # (never a range or a tag) and the sha512 the registry gives for it (dist.integrity)
-NAME = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$")
+NAME = re.compile(r"^(?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*\Z")
 NAME_MOST = 214
 VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 VERSION_MOST = 80

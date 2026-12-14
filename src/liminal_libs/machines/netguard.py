@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import ipaddress
 
+# private as routable_found means it: RFC 1918 and ULA only (Python's is_private also takes loopback,
+# documentation, benchmarking and reserved space)
+PRIVATE = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 SHARED = ipaddress.ip_network("100.64.0.0/10")  # carriers' NAT, and Tailscale's
 DOCUMENTATION = tuple(ipaddress.ip_network(n) for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
                                                           "2001:db8::/32"))
@@ -62,7 +65,7 @@ def routable_found(prefix, avoid=()) -> str:
         return f"{net} is wider than a /{WIDEST}"
     if net.is_link_local or net.network_address.is_unspecified:
         return f"{net} is link-local or the whole internet"
-    if not net.is_private or (net.version == 4 and net.subnet_of(SHARED)):
+    if not any(net.version == p.version and net.subnet_of(p) for p in PRIVATE):
         return f"{net} is not a private network"
     met = overlaps(net, avoid)
     if met:
