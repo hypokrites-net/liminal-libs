@@ -201,7 +201,12 @@ class Guard:
             return _grants_sh(arg)
         if helper not in ("gid", "uid", "ugid", "members", "sha"):
             raise ValueError(f"a guard reads gid, uid, ugid, members, sha or grants, not {helper!r}")
-        expected = "''" if self.expected == "" else sh_word(self.expected, "a guard's value")
+        if self.expected == "":
+            expected = "''"
+        elif helper == "members":  # each name checked on its own: the joined list may pass WORDS_MAX (ten members)
+            expected = "'" + ",".join(clean_words(m, "a member's name") for m in self.expected.split(",")) + "'"
+        else:
+            expected = sh_word(self.expected, "a guard's value")
         return (f"[ \"$(lm_{helper} {sh_word(arg, 'a guard')})\" = {expected} ] || "
                 f"{{ printf '@@ refused guard {n}\\n'; lm_exit 2; }}")
 
