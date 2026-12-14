@@ -57,6 +57,8 @@ def is_refusal(error: BaseException | str, status: int | None = None) -> bool:
     status, a WebSocket close code, a handshake answer, or the feed's own words."""
     if status in REFUSAL_STATUS:
         return True
+    if isinstance(error, OSError) and (error.errno is not None or getattr(error, "winerror", None)):
+        return False  # the system's own error ("too many open files", a socket "forbidden" here): no answer of a server
     text = str(error).lower()
     if any(w in text for w in REFUSAL_WORDS):
         return True
