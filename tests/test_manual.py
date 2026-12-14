@@ -535,3 +535,27 @@ def test_the_pages_view(world, monkeypatch):
                              manual.ledger(world.store, "handmade"))
     assert rows[0]["canonical"] == "TESTFILE_D30102026.ZIP" and rows[0]["held"]["last"] == "2026-10-30"
     assert rows[0]["mtime"] == str(out["found"][0].mtime_ns) and rows[0]["first"] == "2026-10-30"
+
+
+def test_a_side_file_that_cannot_go_in_after_the_file_did_is_said_and_the_ledger_follows(world, monkeypatch):
+    """R29: the year's file replaced, its index not (held open elsewhere): the answer said nothing was changed, the
+    ledger kept the old sum and the old index stayed beside the new file."""
+    _given(world, "TESTFILE_A2025.ZIP", zipped(b"HEAD\r\n" + b"row\r\n" * 10))
+    _import(world, "TESTFILE_A2025.ZIP")
+    folder = world.data / "sources" / "handmade"
+    _given(world, "TESTFILE_A2025.ZIP", zipped(b"HEAD\r\n" + b"row\r\n" * 12))
+    real = os.replace
+
+    def replace(src, dst):
+        if str(dst).endswith(".idx"):
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(manual.os, "replace", replace)
+    with pytest.raises(Refused, match="was imported, but a file made beside it") as e:
+        _import(world, "TESTFILE_A2025.ZIP")
+    assert "nothing was changed" not in str(e.value)
+    new_sha = __import__("hashlib").sha256((folder / "TESTFILE_A2025.ZIP").read_bytes()).hexdigest()
+    imports = json.loads(world.store.kv_get("manual:handmade"))["imports"]
+    assert next(i for i in imports if i["name"] == "TESTFILE_A2025.ZIP")["sha256"] == new_sha
+    assert not (folder / "TESTFILE_A2025.idx").exists() and _parts(world) == []

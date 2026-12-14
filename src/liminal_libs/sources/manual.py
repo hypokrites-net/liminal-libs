@@ -762,6 +762,7 @@ def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], 
     stem, _, ext = name.rpartition(".")
     part = dest / f"{stem}{PART_MARK}{os.getpid()}-{secrets.token_hex(2)}.part.{ext}"
     sides: list[Path] = []
+    moved = False  # the file itself is in place: a failure after is not "nothing was changed"
     try:
         sha, nbytes = _copy(src, seen, part, kind.max_bytes)
         try:
@@ -801,12 +802,26 @@ def _imported(plugin, settings, store, src: Path, seen, *, log: Callable[[str], 
                                                                                               feed),
                                   what=f"{feed}: a file you downloaded, imported"):
                 os.replace(part, target)
+                moved = True
                 for side, final in extras:
                     os.replace(side, dest / final)
         except claims.Taken:
             raise Refused(f"{feed}'s run is reading its files now: your file was checked and nothing was changed; "
                           "import it again when the run ends", 409) from None
     except OSError as e:
+        if moved:  # the file replaced, a side file of it not: the ledger says the new file, the old side files go
+            imp = Imported(name, kind.name, nbytes, sha, checked.first, checked.last, checked.records, checked.kept,
+                           replaced, False, datetime.now(timezone.utc).isoformat(timespec="microseconds"))
+            with lock:
+                note_import(store, feed, imp)
+            for _, final in extras:
+                try:
+                    (dest / final).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            log(f"{feed}: {name} imported, but a file made beside it could not be put in place ({type(e).__name__})")
+            raise Refused(f"{name} was imported, but a file made beside it could not be put in place "
+                          f"({type(e).__name__}): import it again", 409) from None
         if e.errno == errno.ENOSPC:
             raise Refused("no room on the data folder's disk: not imported", 507) from None
         raise Refused(f"the import failed ({type(e).__name__}): nothing was changed", 409) from None
