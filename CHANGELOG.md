@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- T153 adds the light Rust terminal crate with local timestamps, bounded logging,
+  safe display, shared redaction cases and settings. The net feature is reserved
+  for the native log worker and shipper in T39 part 2.
+
 ## 1.123.0 (2026-12-13)
 
 T82: one clean-stop contract (cx-core-a-08, G25, cx-platform-infra-19, cx2-libs-17 to 22).

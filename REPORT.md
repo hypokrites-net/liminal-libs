@@ -1,3 +1,94 @@
+BASE=08a9403749e96fd87326cb925499af6913f8982d
+
+# T153 ? Light Rust terminal (T39 part 1)
+
+The new 0BSD workspace uses edition 2024 and Rust 1.89. It exports the crate as
+liminal_terminal and through its terminal alias. The default and reserved net
+features are empty. No Python release or Xiu files changed.
+
+The worktree index is outside the write sandbox. Git add failed with exit 128
+and elevation requests returned "approval request failed". No commit or push.
+The numbered diffs in patches/ are the fallback specified by AGENTS.md. Apply in
+order to the base only, or use the files already in this worktree.
+
+## Dependencies (D21)
+
+Direct dependencies are log (MIT OR Apache-2.0), serde (MIT OR Apache-2.0),
+serde_json (MIT OR Apache-2.0), windows-sys (MIT OR Apache-2.0, Windows only)
+and libc (MIT OR Apache-2.0, Unix only). Cargo.lock includes their transitive
+dependencies. Generated offline, then built with --locked.
+
+## Behavior and scope
+
+- stamp.rs matches the Xiu original byte for byte. Record serialization recomputes
+  at from t and tz. The fixture is the seq 7 line from test_logbook_at.py,
+  verified directly with records.make and records.dumps.
+- Explicit registration uses HIDE_MIN 4. Automatic register_known uses Python's
+  minimum 8 because the shared corpus explicitly leaves a seven-character value
+  visible. All 42 text cases and 28 field names run from the repository corpus.
+- The queue counts encoded bytes. A contended enqueue counts as a drop.
+  drain numbers survivors and masks them. The console masks its copy before writing.
+  Flush and drop release the batch immediately since there is no worker to wait for.
+  The first logger installation lasts for the process.
+- Browser builds have no native clock or pid. Use stamp::format with the page's
+  clock. Native log workers, shipping, persistence and saved-variable backends
+  remain for part 2. The injected reader supplies expanded saved values.
+  LogAnalyst leaves the lease and summary types to the implementing host.
+
+## Windows acceptance
+
+| Command in rust/ | Exit | Result |
+| --- | --- | --- |
+| cargo fmt --all --check | 0 | Clean |
+| cargo clippy --workspace --all-targets --locked -- -D warnings | 0 | Clean |
+| cargo test --workspace --locked | 0 | 24 passed |
+| cargo build -p liminal-terminal --target wasm32-unknown-unknown --locked | 0 | Built |
+| cargo +1.89 check --workspace --locked | 0 | Passed on 1.89.0 |
+
+From the root, `.venv\Scripts\python -m pytest tests -q -k "logbook or redact"`
+exited 0 with 180 passed, 3 skipped and 4576 deselected. The worktree had no
+venv. The local ignored venv uses Python 3.12, this checkout's src and existing
+installed packages, with TMP and TEMP under rust/target for sandbox access.
+Earlier setup attempts failed on unavailable Python, mismatched NumPy and temp
+permissions. No Python sources changed.
+
+## Undo checks
+
+One isolated copy with the following mutations together gave cargo test exit
+101, 16 failures. The original tree passed all tests.
+
+| Mutation | Failing test |
+| --- | --- |
+| Zero microseconds | a_time_is_written_local_with_microseconds_and_its_offset |
+| Omit at or raise exception cap | python_round_trip, caps_and_escapes |
+| Remove indentation | safe_lines |
+| Disable registered masks | shared_corpus, register_limits, redacts_before_delivery_and_warns_once |
+| Bypass threshold | threshold_and_guard |
+| Remove reserve or double byte allowance | reserve_and_priority, byte_limit |
+| Skip guard flush | macro_tee_and_flush |
+| Ignore named home | workspace_and_log_folder |
+| Change pin, expiry boundary and unit scale | saved_and_pinned, raised_level_expires, units |
+
+The analyst_contract test requires the trait and its method at compile time.
+Removing the workspace or target support breaks the build checks. CI and
+changelog edits were inspected directly. GitHub Actions was not run locally.
+
+## Linux commands for Claude
+
+```bash
+cd rust
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+rustup target add wasm32-unknown-unknown
+cargo build -p liminal-terminal --target wasm32-unknown-unknown --locked
+cargo +1.89 check --workspace --locked
+cd ..
+.venv/bin/python -m pytest tests -q -k "logbook or redact"
+```
+
+---
+
 BASE=3f7928b7e6d23cc21e5f783940f1186fbe0c8025
 
 # T140 Codebase
