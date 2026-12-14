@@ -369,6 +369,8 @@ def test_the_drawing_and_its_icon_come_with_the_library():
     from liminal_libs import ui
 
     js = (ui.STATIC / "codebase.js").read_text(encoding="utf-8")
+    assert "${num(t.repositories)} repositories (${num(t.worktrees)} worktrees)" in js
+    assert "row('Clones', num(t.clones))" in js
     assert "window.LiminalCodebase = { html, side, mount, unmount, colorOf, parts, repoSpec };" in js
     assert "/api/codebase" in js and "/api/codebase/fetch" in js and "'X-Liminal-Charts': '1'" in js  # a write is the page's own
     # a language keeps its colour whatever its rank: the themes' series in a fixed order, the rest together
@@ -439,3 +441,103 @@ def test_an_app_that_inherits_the_login_asks_the_remotes_for_who_is_signed_in_al
         assert "its login is turned off here (LIMINAL_CODEBASE_TEST_LOGIN says 'none')" in refused.value.reason
         assert "start inheriting again without LIMINAL_CODEBASE_TEST_LOGIN" in refused.value.reason
     assert app.api(SimpleNamespace(headers={}), "GET", "/api/interface", {}, None)[0] == 200  # a plain read: anyone's
+
+
+def test_codebase_groups_shared_directories_and_origins_before_counting(tmp_path):
+    tools = Tools()
+    main, clone, linked = tmp_path / "main", tmp_path / "nested" / "copy", tmp_path / "aaa"
+    _files(main, {".git/worktrees/aaa/commondir": "../..\n", "code.py": "one"})
+    _files(clone, {".git/HEAD": "ref: refs/heads/copy", "code.rs": "two"})
+    _files(linked, {".git": "gitdir: ../main/.git/worktrees/aaa\n", "code.js": "three"})
+    tools.git("main", ["code.py"], remote="https://github.com/Team/Repo.git/")
+    tools.git("copy", ["code.rs"], remote="git@github.com:team/repo")
+    tools.git("aaa", ["code.js"], status=STATUS)
+    base = Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: [("app", linked), ("plugin", clone)])
+    assert base.find() == [(main, "git", ["app", "plugin"])]
+    got = base.read()
+    row, = got["repositories"]
+    assert (row["path"], row["branch"], row["changed"]) == (str(main), "main", 0)
+    assert row["worktrees"] == [{"path": str(linked), "branch": "release/0.2.0", "changed": 2}]
+    assert row["clones"] == [{"path": str(clone), "branch": "main", "changed": 0}]
+    assert {k: got["totals"][k] for k in ("repositories", "worktrees", "clones")} == {
+        "repositories": 1, "worktrees": 1, "clones": 2}
+    assert got["mine"]["bytes"] == got["totals"]["bytes"] == 3
+    assert [f for f, cmd in tools.asked if cmd.startswith("git ls-files")] == ["main"]
+
+
+def test_codebase_unrelated_local_repositories_stay_separate(tmp_path):
+    tools = Tools()
+    for name in ("one", "two"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+        tools.git(name, [])
+    assert len(Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: []).find()) == 2
+
+
+@pytest.mark.parametrize("fork", ["TEAM/repo", "https://github.com/team/repo.git"])
+def test_codebase_caches_forks_and_omits_all_copies(tmp_path, fork):
+    tools, calls = Tools(), []
+    for name in ("main", "copy"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+        tools.git(name, [], remote="git@github.com:team/Repo.git")
+
+    def forks():
+        calls.append(now)
+        return {fork} if len(calls) == 1 else set()
+
+    now = 1000.0
+    base = Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: [], forks=forks, clock=lambda: now)
+    assert base.read()["repositories"] == []
+    assert base.fetch()["started"]
+    end = time.monotonic() + 10
+    while time.monotonic() < end and base._kept is None:
+        time.sleep(0.01)
+    assert base.snapshot()["fetching"]["total"] == 0
+    assert not any(cmd.startswith(("git status", "git fetch")) for _, cmd in tools.asked)
+    assert calls == [now]
+    now += cb.KEEP_S + 1
+    assert len(base.find()) == 1 and calls == [1000.0, now]
+
+
+def test_codebase_upstream_remote_is_a_fallback_for_the_entire_origin(tmp_path):
+    tools = Tools()
+    for name in ("main", "copy"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+        tools.git(name, [], remote="https://github.com/team/repo")
+    tools.say("main", "git config --get-regexp", b"remote.origin.url https://github.com/team/repo\n"
+              b"remote.upstream.url https://github.com/other/repo\n")
+    base = Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: [])
+    assert base.find() == []
+    authoritative = Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: [], forks=set)
+    assert len(authoritative.find()) == 1
+
+
+def test_codebase_uses_attached_github_reading_without_refresh(workspace, tools):
+    from types import SimpleNamespace
+
+    reading = SimpleNamespace(repos=({"full_name": "pcxmac-dev/liminal-libs", "fork": True},))
+    app = SimpleNamespace(_plugins={})
+    base = _base(workspace, tools, app=app)
+    assert len(base.find()) == 4
+    app._plugins["github"] = SimpleNamespace(_kept=lambda: reading)
+    assert {top.name for top, _, _ in base.find()} == {"legacy", "tool", "loose"}
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_codebase_fetch_once_per_origin_even_when_selected_by_alias(tmp_path, selected):
+    main, linked, clone = tmp_path / "main", tmp_path / "work", tmp_path / "second"
+    _files(main, {".git/worktrees/work/commondir": "../.."})
+    _files(linked, {".git": "gitdir: ../main/.git/worktrees/work"})
+    (clone / ".git").mkdir(parents=True)
+    tools = Tools()
+    for path in (main, linked, clone):
+        tools.git(path.name, [], remote="ssh://git@github.com/team/repo.git")
+        tools.say(path.name, "git fetch")
+    base = Codebase(roots=[tmp_path], runner=tools, own_parts=lambda: [])
+    assert base.fetch(paths=[linked, clone] if selected else None)["started"]
+    end = time.monotonic() + 10
+    while time.monotonic() < end and base._kept is None:
+        time.sleep(0.01)
+    assert [f for f, cmd in tools.asked if cmd.startswith("git fetch")] == ["main"]
+    got = base.snapshot()
+    assert got["fetching"]["done"] == got["fetching"]["total"] == 1
+    assert got["state"] == "ready" and len(got["repositories"]) == 1

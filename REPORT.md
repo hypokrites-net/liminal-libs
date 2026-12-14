@@ -1,3 +1,33 @@
+BASE=3f7928b7e6d23cc21e5f783940f1186fbe0c8025
+
+# T140 Codebase
+
+Group linked checkouts by common Git directory and independent clones by origin.
+Prefer a shallow main checkout, breaking ties by path. Only that checkout contributes files.
+
+Forks supplied as URLs or owner/name are cached for KEEP_S. The attached GitHub plugin
+currently exposes a partial cached reading through _kept() (30 recent repositories).
+Codebase never requests a refresh. An upstream remote flags origins outside that reading.
+
+The clone total includes each independent Git checkout. Each row lists additional clones
+and linked worktrees. Selecting any of their paths fetches once from the main checkout.
+
+## Checks and handoff
+
+- Bundled Python 3.12 with local development packages and this checkout first on PYTHONPATH.
+- python -m pytest tests -k codebase -q passed 22 tests.
+- Full suite once, 4733 passed, 20 skipped, 3 failed and one teardown error.
+  My temporary process guard intercepted simulated subprocess audit events. With the
+  guard at Windows process creation, all 44 tests in test_no_outside.py, test_traffic.py
+  and test_codebase.py passed on rerun. No repository changes for the rerun.
+- Node syntax and rendering checks passed with 89 repositories, 245 worktrees and 102 clones.
+- Ruff was unavailable and installation approval failed.
+- Shared Git index writes were denied and approval failed. The commits are on the same
+  branch in build/private. Apply build/T140-handoff/*.patch once to the clean base.
+  The dispatched checkout contains the edits uncommitted. Nothing was pushed.
+
+## Earlier reports
+
 BASE=b96d5e56bfecbec614c6a82ba07c1a305994bb3a
 
 # T82b clean-stop review for liminal-libs 1.123.0

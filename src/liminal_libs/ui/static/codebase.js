@@ -136,7 +136,7 @@
     const state = v.error ? `<span class="error">${esc(v.error)}</span>`
       : asking ? `asking the remotes: ${num(f.done)} of ${num(f.total)}`
         : reading ? `reading${d && d.progress && d.progress.total ? `: ${num(d.progress.done)} of ${num(d.progress.total)} repositories` : '…'}`
-          : `${num(t.repositories)} repositories · ${num(t.files)} files · ${num(t.lines)} lines · read at ${esc(clock(d.at))}`;
+          : `${num(t.repositories)} repositories (${num(t.worktrees)} worktrees) · ${num(t.files)} files · ${num(t.lines)} lines · read at ${esc(clock(d.at))}`;
     const failed = f && f.ended && (f.errors || []).length
       ? `<p class="muted small">Not every remote answered: ${f.errors.map((e) => `${esc(e.name)} (${esc(e.why)})`).join('; ')}</p>` : '';
     const head = `<div class="cb-head"><h2>Codebase</h2><span class="cb-tools">`
@@ -188,7 +188,8 @@
     const used = repos.filter((x) => (x.used || []).length);
     return `<div class="cb-side"><h3>Codebase</h3><div class="muted small">the repositories this software is made of, and their code</div><dl>`
       + row('Workspace', esc((d && d.workspace) || 'none: the code is where it was installed'))
-      + row('Repositories', num(t.repositories)) + row('Behind their remote', num(t.behind)) + row('Ahead of it', num(t.ahead))
+      + row('Repositories', num(t.repositories)) + row('Worktrees', num(t.worktrees)) + row('Clones', num(t.clones))
+      + row('Behind their remote', num(t.behind)) + row('Ahead of it', num(t.ahead))
       + row('With changes', num(t.changed)) + row('Counted', t.files === undefined ? '' : `${num(t.files)} files, ${num(t.lines)} lines`)
       + row('This app runs from', used.length ? `${esc(used.map((x) => x.name).join(', '))} (${num(mine.lines)} lines)` : '')
       + `</dl><h4>Left out of the count</h4><dl>`

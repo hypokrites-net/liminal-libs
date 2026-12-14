@@ -6,7 +6,7 @@ will be added to all the 'apps' just like connections"; "it will also say how fa
 
 Every app of the frame holds one (`App.codebase`, as it holds its `Traffic`) and answers it at `GET /api/codebase`:
 
-- **The repositories**: every working copy in the workspace (git, Subversion, Mercurial; `layout.home()`), and the
+- **The repositories**: one row per repository in the workspace (git, Subversion, Mercurial; `layout.home()`), and the
   folders this app's own code runs from when they are in none ("if there are"). Each says its branch, the commit
   checked out, its remote (never a name or a token in its address), what is changed and not committed, and how far it
   is ahead of and behind the branch it follows there, as of when that remote was last asked.
@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -197,9 +198,8 @@ def _words(raw: bytes) -> str:
     return (raw or b"").decode("utf-8", "replace").strip()
 
 
-def _last_asked(top: Path) -> float | None:
-    """When a git working copy last asked its remote: its FETCH_HEAD's time (a worktree's or a submodule's is where
-    its .git file points, or in the repository it shares). None when it never did."""
+def _git_dirs(top: Path) -> list[Path]:
+    """The checkout's own git directory, then its common directory when linked."""
     mark = top / ".git"
     folders = [mark]
     try:
@@ -211,10 +211,45 @@ def _last_asked(top: Path) -> float | None:
                 shared = own / "commondir"
                 if shared.is_file():
                     folders.append((own / shared.read_text(encoding="utf-8", errors="replace").strip()).resolve())
+    except (OSError, ValueError, RuntimeError):
+        return [mark]
+    return folders
+
+
+def _last_asked(top: Path) -> float | None:
+    folders = _git_dirs(top)
+    try:
         times = [f.stat().st_mtime for f in (d / "FETCH_HEAD" for d in folders) if f.is_file()]
     except OSError:
         return None
     return max(times) if times else None
+
+
+def _origin(url: str) -> str:
+    """Compare network origins across transports, preserving case on other servers."""
+    url = plain_address(url).rstrip("/").removesuffix(".git")
+    match = re.fullmatch(r"(?:\w+://|[^/@]+@)([^/:]+)[:/](.+)", url)
+    if not match:
+        return url
+    host, path = match.groups()
+    return host.lower() + "/" + (path.lower() if host.lower() == "github.com" else path)
+
+
+def _fork_origin(name: str) -> str:
+    if re.fullmatch(r"[^/:]+/[^/]+", name):
+        return "github.com/" + name.lower().removesuffix(".git")
+    return _origin(name)
+
+
+@dataclass
+class _Repository:
+    top: Path
+    kind: str
+    used: list[str] = field(default_factory=list)
+    worktrees: list[Path] = field(default_factory=list)
+    clones: list[Path] = field(default_factory=list)
+    upstream: bool = False
+    has_remote: bool = False
 
 
 class Codebase:
@@ -223,12 +258,16 @@ class Codebase:
     workspace by default. `runner`, `clock`, `own_parts`: a test's stand-ins."""
 
     def __init__(self, app=None, roots=None, runner: Runner | None = None, clock: Callable[[], float] = time.time,
-                 own_parts: Callable[[], list[tuple[str, Path]]] | None = None):
+                 own_parts: Callable[[], list[tuple[str, Path]]] | None = None,
+                 forks: Callable[[], set[str]] | None = None):
         self.app = app
         self._roots = [Path(r) for r in roots] if roots is not None else None
         self.runner = runner or run
         self.clock = clock
         self._own_parts = own_parts
+        self._forks = forks
+        self._fork_lock = threading.Lock()
+        self._fork_cache: tuple[float, set[str]] | None = None
         self._lock = threading.Lock()
         self._kept: dict | None = None  # the last reading
         self._reading: threading.Thread | None = None
@@ -271,7 +310,7 @@ class Codebase:
                 part("the login it holds", held)
         return out
 
-    def find(self) -> list[tuple[Path, str, list[str]]]:
+    def _copies(self) -> list[tuple[Path, str, list[str]]]:
         """Every working copy under the roots, and the folders of this app's own parts that are in none: (its top
         folder, its kind or "", what of this app runs from it), by name."""
         found: dict[Path, str] = {}
@@ -302,15 +341,90 @@ class Codebase:
                 used[where].append(what)
         return sorted(((top, kind, used.get(top, [])) for top, kind in found.items()), key=lambda r: (r[0].name.lower(), str(r[0])))
 
+    def find(self) -> list[tuple[Path, str, list[str]]]:
+        """One main checkout per repository, with the parts using any of its copies."""
+        return [(r.top, r.kind, r.used) for r in self._repositories()]
+
+    def _fork_metadata(self) -> tuple[set[str], set[str] | None]:
+        """Forks and covered origins. None means the supplied set covers all origins."""
+        if self._forks is not None:
+            with self._fork_lock:
+                now = self.clock()
+                if self._fork_cache is None or now - self._fork_cache[0] > KEEP_S:
+                    try:
+                        names = self._forks()
+                    except Exception:  # noqa: BLE001 - keep known forks and fall back to local evidence
+                        return (self._fork_cache[1] if self._fork_cache else set()), set()
+                    origins = {_fork_origin(n)
+                               for n in names}
+                    self._fork_cache = now, origins
+                return self._fork_cache[1], None
+
+        # The attached plugin already caches a partial reading. Never refresh it here.
+        plugin = getattr(self.app, "_plugins", {}).get("github")
+        kept = getattr(plugin, "_kept", None)
+        try:
+            reading = kept() if kept else None
+        except Exception:  # noqa: BLE001 - local discovery still works without the plugin
+            reading = None
+        known = {_fork_origin(r["full_name"]): r["fork"]
+                 for r in getattr(reading, "repos", ()) if isinstance(r, dict) and r.get("full_name") and "fork" in r}
+        return {url for url, fork in known.items() if fork}, set(known)
+
+    def _remotes(self, top: Path) -> dict[str, str]:
+        code, out, _ = self.runner(["git", "config", "--get-regexp", r"^remote\..*\.url$"], str(top), COMMAND_S)
+        if code:
+            return {}
+        return {key[7:-4]: plain_address(url) for key, _, url in
+                (line.partition(" ") for line in _words(out).splitlines()) if url}
+
+    def _repositories(self) -> list[_Repository]:
+        groups: dict[Path, _Repository] = {}
+        for top, kind, used in self._copies():
+            common = _git_dirs(top)[-1] if kind == "git" else top
+            group = groups.setdefault(common, _Repository(top, kind))
+            if top != group.top:
+                group.worktrees.append(top)
+            group.used.extend(label for label in used if label not in group.used)
+        for common, group in groups.items():
+            # A linked tree can sort before its main checkout.
+            if common.name == ".git" and common.parent in group.worktrees:
+                group.worktrees.remove(common.parent)
+                group.worktrees.append(group.top)
+                group.top = common.parent
+
+        forks, covered = self._fork_metadata()
+
+        def origin(group: _Repository) -> str:
+            if group.kind != "git":
+                return ""
+            remotes = self._remotes(group.top)
+            group.has_remote = bool(remotes)
+            group.upstream = "upstream" in remotes
+            return _origin(remotes.get("origin", ""))
+
+        ordered = sorted(groups.values(), key=lambda r: (len(r.top.parts), r.top))
+        repos: dict[str | Path, _Repository] = {}
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            for group, url in zip(ordered, pool.map(origin, ordered)):
+                main = repos.setdefault(url or group.top, group)
+                if main is not group:
+                    main.upstream |= group.upstream
+                    main.clones.append(group.top)
+                    main.worktrees.extend(group.worktrees)
+                    main.used.extend(label for label in group.used if label not in main.used)
+        visible = [repo for key, repo in repos.items()
+                   if key not in forks and not (repo.upstream and covered is not None and key not in covered)]
+        return sorted(visible, key=lambda r: (r.top.name.lower(), str(r.top)))
+
     # -- one working copy ------------------------------------------------------------------------------------------------
-    def _git(self, top: Path) -> tuple[dict, list[str] | None]:
-        """A git working copy as it stands (no remote is asked), and its tracked files."""
+    def _status(self, top: Path) -> dict:
         info: dict = {}
         code, out, err = self.runner(["git", "status", "--porcelain=v2", "--branch"], str(top), COMMAND_S)
         if code:
             info["problem"] = "git is not installed here: this working copy is not read" if code == 127 else \
                 f"git could not read it: {plain_address(_words(err).splitlines()[-1]) if _words(err) else code}"
-            return info, None
+            return info
         changed = untracked = 0
         for line in _words(out).splitlines():
             if line.startswith("# branch.head "):
@@ -325,6 +439,17 @@ class Codebase:
             elif line.startswith("? "):
                 untracked += 1
         info["changed"], info["untracked"] = changed, untracked
+        return info
+
+    def _copy_state(self, top: Path) -> dict:
+        status = self._status(top)
+        return {"path": str(top), "branch": status.get("branch", ""), "changed": status.get("changed")}
+
+    def _git(self, top: Path) -> tuple[dict, list[str] | None]:
+        """A git working copy as it stands (no remote is asked), and its tracked files."""
+        info = self._status(top)
+        if "problem" in info:
+            return info, None
         code, out, _ = self.runner(["git", "log", "-1", "--format=%h%x1f%cI%x1f%s"], str(top), COMMAND_S)
         if not code and _words(out):
             info["commit"], info["when"], info["subject"] = (_words(out).split("\x1f") + ["", ""])[:3]
@@ -397,15 +522,17 @@ class Codebase:
     def read(self) -> dict:
         """Everything read now: every repository, the code of all of them and of this app's own parts. Slow (a few
         processes a repository, every file read once): `snapshot` does it in a thread."""
-        found = self.find()
+        found = self._repositories()
         with self._lock:
             self._progress = {"done": 0, "total": len(found)}
 
-        def one(item) -> tuple[dict, Counts]:
-            got = self.repository(*item)
+        def one(item: _Repository) -> tuple[dict, Counts]:
+            row, counts = self.repository(item.top, item.kind, item.used)
+            row["worktrees"] = [self._copy_state(p) for p in item.worktrees]
+            row["clones"] = [self._copy_state(p) for p in item.clones]
             with self._lock:
                 self._progress["done"] += 1
-            return got
+            return row, counts
 
         # A few at a time: measured on a workspace of 49 repositories, 4.0 s of a 4.25 s reading was waiting for its
         # 196 git commands one after another (20 ms each), 0.2 s reading the files
@@ -421,6 +548,8 @@ class Codebase:
         return {"state": "ready", "at": self.clock(), "app": getattr(self.app, "NAME", "") or "",
                 "workspace": str(roots[0]) if roots else None, "repositories": rows,
                 "languages": whole.rows(), "totals": {**whole.totals(), "repositories": len(rows),
+                                                      "worktrees": sum(len(r["worktrees"]) for r in rows),
+                                                      "clones": sum(1 + len(r["clones"]) for r in rows if r["kind"] == "git"),
                                                       "behind": sum(1 for r in rows if r["behind"]),
                                                       "ahead": sum(1 for r in rows if r["ahead"]),
                                                       "changed": sum(1 for r in rows if r["changed"] or r["untracked"])},
@@ -465,8 +594,8 @@ class Codebase:
     # -- asking the remotes (the user's own click) ---------------------------------------------------------------------
     def fetch(self, paths=None) -> dict:
         """The remotes asked what they have (git fetch: the remote-tracking branches move, nothing checked out does),
-        for every git working copy that has one, or the ones at `paths` (a repository is told by where it is: two
-        of one name are not rare, a plugin's checkout and its clone); then everything is read again. In a thread:
+        once per git repository with a remote. Any checkout path selects its main checkout.
+        Then everything is read again. In a thread:
         `snapshot` says how far it is (`fetching`: done, total, the ones that could not be asked). Asked for by the
         user on the page, never by itself."""
         wanted = {str(Path(p)) for p in paths} if paths else None
@@ -480,12 +609,13 @@ class Codebase:
     def _fetch_all(self, wanted: set | None) -> None:
         errors: list[dict] = []
         try:
-            tops = [top for top, kind, _ in self.find() if kind == "git" and (wanted is None or str(top) in wanted)]
+            repos = [r for r in self._repositories() if r.kind == "git" and
+                     (wanted is None or any(str(p) in wanted for p in (r.top, *r.worktrees, *r.clones)))]
             with self._lock:
-                self._fetching["total"] = len(tops)
-            for top in tops:
-                code, out, _ = self.runner(["git", "config", "--get-regexp", r"^remote\..*\.url$"], str(top), COMMAND_S)
-                if not code and _words(out):  # a working copy with no remote has nothing to ask
+                self._fetching["total"] = len(repos)
+            for repo in repos:
+                top = repo.top
+                if repo.has_remote:
                     code, _, err = self.runner(["git", "fetch", "--quiet"], str(top), FETCH_S)
                     if code:
                         said = _words(err).splitlines()
