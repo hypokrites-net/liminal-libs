@@ -772,6 +772,15 @@ def test_a_helpers_policy_lets_a_suite_in_as_its_share_says(tmp_path):
     # what the helper may open besides its own folders: the folders of the instances shared with someone, no other
     assert policy.roots() == [other.resolve()]
     assert policy.access(str(tmp_path / "ledger" / "requests.db"), "linux::Ubuntu") == ("write", "")  # its other folders: as they were
+    # R26: the shared instance's folder is no open door: an unshared instance beside it, or any other file under it, is
+    # refused whoever asks, and an unshared instance elsewhere too
+    kept["text"] = Kept(instances={**mine.instances, "beside": Instance("beside", where=str(other / "b.db"))},
+                        builtin=mine.builtin).text()
+    clock["now"] += databases.POLICY_S
+    assert policy.access(str(other / "b.db"), "linux::Fedora")[0] == "" and policy.access(str(other / "b.db"), "")[0] == ""
+    assert policy.access(str(other / "sub" / "x.db"), "linux::Fedora")[0] == ""
+    assert policy.access(str(tmp_path / "private" / "p.db"), "linux::Ubuntu")[0] == ""
+    assert policy.access(str(other / "away.db"), "linux::Fedora")[0] == "read"
     # settings that cannot be read are as none set
     kept["text"] = "{broken"
     clock["now"] += databases.POLICY_S

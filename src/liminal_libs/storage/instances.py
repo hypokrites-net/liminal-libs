@@ -341,13 +341,19 @@ class SharePolicy:
         except (OSError, ValueError):
             return "", f"{path} is no path here"
         name, shares = DATA, self.kept().builtin.get(DATA, ())
+        base = self.data_dir.resolve()
+        inside = p == base or base in p.parents
         for place, instance, its in self._places():
             if p == place or p.name.startswith(place.name + "-") and p.parent == place.parent:  # (its -wal, -shm)
                 name, shares = instance, its
+                if not its and not inside:  # its folder may be a root for a shared sibling: still this system's alone
+                    return "", f"{instance} is not shared: this system alone opens it"
                 break
         else:
-            base = self.data_dir.resolve()
-            if not (p == base or base in p.parents):
+            if not inside:
+                if any(r == p.parent or r in p.parents for r in self.roots()):
+                    # a shared instance's folder opens that instance, not every file beside or below it
+                    return "", f"{path} is no instance shared with another system"
                 return "write", ""  # the helper's other folders (the ledger's): as they were
         if not shares:
             return "write", ""
