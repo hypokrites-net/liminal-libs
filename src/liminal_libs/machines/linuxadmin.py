@@ -173,7 +173,11 @@ class LinuxAdmin(Admin):
     def linux_run(self, argv, timeout):
         """A read on this Linux as the platform's user (the probe, sudo's listing), answering as subprocess.run does,
         with text."""
-        return proctree.run(list(argv), timeout, text=True, env=inherited())  # no LIMINAL_* name
+        done = proctree.run(list(argv), timeout, env=inherited())  # no LIMINAL_* name
+        # read as UTF-8 with any other byte replaced: one such byte in /etc/passwd or /proc/mounts stopped every read
+        done.stdout, done.stderr = (b.decode("utf-8", "replace") if isinstance(b, bytes) else b
+                                    for b in (done.stdout, done.stderr))
+        return done
 
     def linux_spawn(self, argv):
         """sudo's conversation started with byte pipes, owned by this plugin in the process ledger, so its stop ends

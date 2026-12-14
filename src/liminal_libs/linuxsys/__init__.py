@@ -58,6 +58,7 @@ def _no_window() -> int:
 
 def _run(argv, timeout=None):
     return subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout,
+                          encoding="utf-8", errors="replace",
                           check=False, env=command_env(), creationflags=_no_window())
 
 
