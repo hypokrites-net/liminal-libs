@@ -24,6 +24,16 @@ from .child_env import inherited
 FRESH_SECONDS = 10.0  # an empty or unreadable lock younger than this is being written: held
 
 
+ERROR_ACCESS_DENIED = 5
+
+
+def _kernel32():
+    """Windows' kernel32 with its last error kept, and the reader of that error."""
+    import ctypes
+
+    return ctypes.WinDLL("kernel32", use_last_error=True), ctypes.get_last_error
+
+
 def pid_alive(pid: int) -> bool:
     """Whether a process with this id is running (Windows and POSIX)."""
     if pid <= 0:
@@ -31,10 +41,11 @@ def pid_alive(pid: int) -> bool:
     if sys.platform == "win32":
         import ctypes
 
-        kernel32 = ctypes.windll.kernel32
+        kernel32, last_error = _kernel32()
         handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
-            return False
+            # access denied: a live process of another account or a service (as PermissionError on POSIX)
+            return last_error() == ERROR_ACCESS_DENIED
         try:
             code = ctypes.c_ulong()
             return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
