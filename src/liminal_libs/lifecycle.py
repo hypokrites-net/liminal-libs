@@ -691,6 +691,15 @@ def _unlink_if(lock: Path, said: str | None) -> None:
         lock.unlink(missing_ok=True)
 
 
+def _same_file(lock: Path, created: os.stat_result) -> bool:
+    """The lock path still names the file a hold made (its fstat), so removing it removes no one else's."""
+    try:
+        now = os.stat(lock)
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (created.st_dev, created.st_ino)
+
+
 # Across Ledger instances, remember only completed holds whose cleanup failed.
 _left_markers = {}
 
@@ -768,27 +777,43 @@ class Ledger:
                         self._sleep(0.02)
             published = completed = False
             full = mark
+            ours = False  # T82g: the lock path still names the file this hold made, checked before its close
             try:
                 try:
-                    marker = os.fdopen(fd, "w")
+                    created = os.fstat(fd)
                 except BaseException:
                     os.close(fd)
                     raise
-                with marker:
-                    marker.write(mark)
-                    marker.flush()
-                    os.fsync(marker.fileno())
+                try:
+                    marker = os.fdopen(fd, "w")
+                except BaseException:
+                    ours = _same_file(lock, created)
+                    os.close(fd)
+                    raise
+                checked = False
+                try:
+                    with marker:
+                        try:
+                            marker.write(mark)
+                            marker.flush()
+                            os.fsync(marker.fileno())
+                        except BaseException:
+                            ours, checked = _same_file(lock, created), True
+                            raise
+                except BaseException:
+                    if not checked:  # the close itself failed: the descriptor is gone, the identity still holds
+                        ours = _same_file(lock, created)
+                    raise
                 published = True
                 yield
                 completed = True
             finally:
-                if not published:
-                    partial = _said(lock)
-                    if partial is not None and mark.startswith(partial):
-                        mark = partial
                 for attempt in range(5):
                     try:
-                        _unlink_if(lock, mark)
+                        if published:
+                            _unlink_if(lock, mark)
+                        elif ours:
+                            lock.unlink(missing_ok=True)
                     except OSError:
                         if attempt < 4:
                             self._sleep(0.02)

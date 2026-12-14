@@ -494,6 +494,28 @@ def test_a_failed_marker_write_whose_cleanup_fails_is_not_kept_as_a_leftover(tmp
     assert lock not in lifecycle._left_markers
 
 
+@pytest.mark.skipif(os.name == "nt", reason="an open file cannot be replaced on Windows")
+def test_a_failed_marker_write_leaves_a_marker_another_writer_put_in_its_place(tmp_path, monkeypatch):
+    """T82g (T82f finding 2): after a failed write the hold removes the lock file only if it is still the one it made,
+    never another writer's empty marker that merely matches an empty prefix."""
+    path = tmp_path / "processes" / "here.json"
+    lock = path.with_name("here.json.lock")
+    path.parent.mkdir(parents=True)
+    ledger = lifecycle.Ledger(path, FakeTable([Proc(ME, 1, "x", "me", 5)]), sleep=lambda s: None)
+    real_fdopen = os.fdopen
+
+    def fdopen(fd, *a, **k):
+        lock.unlink()
+        lock.write_text("")  # another writer, still publishing its identity
+        os.close(fd)  # the real fdopen fails on a closed descriptor
+        return real_fdopen(fd, *a, **k)
+    monkeypatch.setattr(lifecycle.os, "fdopen", fdopen)
+    with pytest.raises(OSError):
+        with ledger._held():
+            pass
+    assert lock.exists() and lock.read_text() == ""
+
+
 def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     class Child:
         pid, _handle = 8001, 77
