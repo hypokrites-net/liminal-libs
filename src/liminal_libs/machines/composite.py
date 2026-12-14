@@ -311,7 +311,10 @@ class Composite:
         with self._lock:
             if not self.path.exists() or infrastructure.foreign(self.path.parent):
                 return {}
-            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            try:
+                conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            except sqlite3.Error:
+                return {}
             try:
                 rows = conn.execute(
                     "SELECT e.key, v.source, v.claim, v.last FROM evidence v JOIN entities e ON e.id = v.entity"
@@ -350,9 +353,12 @@ class Composite:
         """What waits to be looked up, the longest waiting first: [{"kind", "key", "what", "why", "left", "tries",
         "first", "last"}]."""
         with self._lock:
-            if not self.path.exists():
+            if not self.path.exists() or infrastructure.foreign(self.path.parent):
                 return []
-            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            try:
+                conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            except sqlite3.Error:
+                return []
             try:
                 rows = conn.execute("SELECT kind, key, what, why, left, tries, first, last FROM queue WHERE done IS"
                                     " NULL ORDER BY first, id LIMIT ?", (int(limit),)).fetchall()
@@ -360,15 +366,18 @@ class Composite:
                 return []
             finally:
                 conn.close()
-        return [{"kind": k, "key": key, "what": what, "why": why, "left": json.loads(left), "tries": tries,
+        return [{"kind": k, "key": key, "what": what, "why": why, "left": _listed(left), "tries": tries,
                  "first": first, "last": last} for k, key, what, why, left, tries, first, last in rows]
 
     def estimate(self, address) -> dict | None:
         """A router's best place: {"lat", "lon", "label", "confidence", "sources"}, or None."""
         with self._lock:
-            if not self.path.exists():
+            if not self.path.exists() or infrastructure.foreign(self.path.parent):
                 return None
-            conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            try:
+                conn = open_database(sqlite3.connect, str(self.path), timeout=10)
+            except sqlite3.Error:
+                return None
             try:
                 row = conn.execute("SELECT e.lat, e.lon, e.label, e.confidence, e.sources FROM estimates e JOIN"
                                    " entities n ON n.id = e.entity WHERE n.kind = 'router' AND n.key = ?",
@@ -378,3 +387,12 @@ class Composite:
             finally:
                 conn.close()
         return None if row is None else dict(zip(("lat", "lon", "label", "confidence", "sources"), row))
+
+
+def _listed(text) -> list:
+    """A queue row's `left` as a list: [] for one that is not a JSON list (a hand-edited or foreign file)."""
+    try:
+        got = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    return got if isinstance(got, list) else []

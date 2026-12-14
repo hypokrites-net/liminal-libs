@@ -147,3 +147,18 @@ def test_what_the_lookups_found_is_handed_back_within_its_day_the_newest_claim_o
     assert got["62.0.0.2"] == (clock.now - 60, {"name": "two.example.net", **rdap})  # as old as its oldest part
     assert c.lookups(clock.now - 30) == {"62.0.0.2": (clock.now, {"name": "two.example.net"})}
     assert c.lookups(clock.now + 1) == {}
+
+
+def test_a_queue_row_that_is_not_json_and_a_file_that_will_not_open_give_the_empty_answers(tmp_path):
+    """R227: one bad `left` emptied no list but raised; a file that cannot be opened raised too."""
+    c = Composite(clock=Clock())
+    c.record([{"address": "62.0.0.2", "n": 4, "ms": None, "lat": None, "lon": None}], {}, "")
+    conn = sqlite3.connect(str(c.path))
+    with conn:
+        conn.execute("UPDATE queue SET left = 'not json'")
+    conn.close()
+    (waiting,) = c.queue()
+    assert waiting["left"] == []
+    (tmp_path / "a-folder.db").mkdir()
+    c = Composite(tmp_path / "a-folder.db", clock=Clock())
+    assert c.queue() == [] and c.estimate("62.0.0.2") is None and c.lookups(0) == {}
