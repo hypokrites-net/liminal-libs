@@ -75,6 +75,16 @@ def test_an_elevated_script_goes_through_start_process_and_a_file(monkeypatch, t
     assert list(tmp_path.iterdir()) == []  # the output file removed
 
 
+def test_a_service_the_scm_cannot_open_needs_an_administrator():
+    """Restart-Service refused to a user who is no administrator says no "access is denied", only that the service
+    cannot be opened: run_admin counts it as needing UAC all the same (R49)."""
+    said = "Service 'Spooler (Spooler)' cannot be stopped due to the following error: Cannot open Spooler service on computer '.'."
+    ps = PowerShell(runner=lambda args, timeout: (1, ERROR_MARK + said, ""), env={})
+    with pytest.raises(CommandError) as e:
+        ps.run_admin("Restart-Service Spooler")
+    assert e.value.denied and "LIMINAL_ELEVATE=prompt" in str(e.value)
+
+
 def test_without_a_desktop_windows_is_not_asked_and_nothing_waits():
     """A platform on no desktop (a boot service, before anyone signs in; 1.47.0): Windows' prompt cannot show, so an
     elevated script is refused at once, denied, and powershell.exe is never started for it."""

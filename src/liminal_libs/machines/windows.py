@@ -10,6 +10,7 @@ import base64
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,9 @@ PRELUDE = ("$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyCont
            "[Console]::OutputEncoding = [Text.Encoding]::UTF8\n")
 DENIED = ("access is denied", "access denied", "0x80070005", "requires elevation", "run as administrator",
           "administrator privileges", "permission denied", "not have permission")
+# Start/Stop/Restart-Service refused to a user who is no administrator: PowerShell's words hold no "access is denied"
+# (that is the inner exception's), only the Service Control Manager's refusal to open the service (R49)
+CANNOT_OPEN = re.compile(r"cannot open \S+ service on computer", re.IGNORECASE)
 SINGLE_QUOTES = "'‘’‚‛"  # what PowerShell takes for a single quote: ' and the typographic four
 ELEVATED_PREFIX = "liminal-elevated-"  # an elevated script's output file in the temporary folder (run_elevated)
 ELEVATED_SWEEP_S = 6 * 3600.0  # one left this long by an elevated script that outlived its wait is removed by the next
@@ -141,7 +145,7 @@ class PowerShell:
         if code != 0:
             words = next((line[len(ERROR_MARK):].strip() for line in out.splitlines() if line.startswith(ERROR_MARK)), "")
             words = words or _clean(err) or out.strip() or f"PowerShell failed ({code})"
-            raise CommandError(words, denied=any(d in words.lower() for d in DENIED))
+            raise CommandError(words, denied=any(d in words.lower() for d in DENIED) or bool(CANNOT_OPEN.search(words)))
         return out
 
     def json(self, script: str, timeout: float = TIMEOUT_S) -> list[dict]:
