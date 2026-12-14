@@ -455,6 +455,20 @@ def test_a_lock_file_is_taken_only_from_a_holder_gone_and_a_hold_removes_only_it
 
 
 
+def test_an_empty_marker_with_a_future_mtime_is_reclaimed(tmp_path):
+    """T82g (T82f finding 4): a clock set back left an empty marker's mtime ahead of now; it must not wait forever."""
+    path = tmp_path / "processes" / "here.json"
+    lock = path.with_name("here.json.lock")
+    lock.parent.mkdir(parents=True)
+    lock.write_text("")
+    ahead = time.time() + 3600
+    os.utime(lock, (ahead, ahead))
+    clock = FakeClock()
+    ledger = lifecycle.Ledger(path, FakeTable([Proc(ME, 1, "x", "me", 5)]), clock=clock, sleep=clock.sleep)
+    ledger.add(_row())
+    assert ledger.error == "" and not lock.exists() and [r.pid for r in ledger._read()] == [7101]
+
+
 def test_spawn_writes_its_row_and_ties_the_child_to_its_owner(monkeypatch):
     class Child:
         pid, _handle = 8001, 77

@@ -809,7 +809,8 @@ class Ledger:
             started = None if parts[1] == "None" else int(parts[1])
         except (IndexError, ValueError):
             try:
-                return time.time() - lock.stat().st_mtime >= LOCK_WAIT_S
+                # A clock set back leaves an mtime ahead of now: as stale as an old one (T82g).
+                return abs(time.time() - lock.stat().st_mtime) >= LOCK_WAIT_S
             except OSError:
                 return False
         if not self.table.alive(pid):
