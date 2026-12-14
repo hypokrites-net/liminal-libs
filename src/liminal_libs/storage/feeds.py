@@ -1242,9 +1242,13 @@ class FeedStore:
         if timespan in history.CALENDAR or not self.history_on(source):
             return []
         try:
-            return history.current(conn, lo_ms, hi_ms)
+            months = history.current(conn, lo_ms, hi_ms)
         except sqlite3.Error:
             return []
+        # a month whose file is not here (a backup opened elsewhere carries the manifest, not the files) is read
+        # from SQLite, where its rows still are (R27)
+        folder = self.history_dir / source if self.history_dir is not None else None
+        return [m for m in months if folder is not None and (folder / m[2]).exists()]
 
     def _bar_frame(self, source: str, conn: sqlite3.Connection, table: str, months: list, sql: str,
                    params: Sequence, order: list[str]) -> pd.DataFrame:
