@@ -211,3 +211,30 @@ def test_what_was_found_before_is_put_back_within_its_day_and_only_a_missing_par
     clock.now += lookups.KEEP_S  # the day out: 62.0.0.1 is asked again
     lk.want(["62.0.0.1"])
     assert lk.describe()["waiting"] == 1
+
+
+def test_a_bootstrap_that_cannot_be_read_is_not_asked_again_at_once_and_an_older_table_still_answers(monkeypatch):
+    """R33: each step asked the bootstrap URL again (about twice a second) while it failed, and a week-old table was
+    thrown away on one failed refresh."""
+    gets, up = [], {"ok": True}
+
+    def get(url):
+        gets.append(url)
+        if not up["ok"]:
+            return 503, {}, None, ""
+        if url == BOOTSTRAP[0]:
+            return 200, {}, BOOT4, ""
+        return (200, {}, BOOT6, "") if url == BOOTSTRAP[1] else (404, {}, None, "")
+    monkeypatch.setattr(lookups, "_get", get)
+    clock = Clock()
+    lk = Lookups(clock=clock, sleep=lambda s: None, start=lambda work: None, bootstrap=BOOTSTRAP)
+    up["ok"] = False
+    for _ in range(5):
+        assert lk._load_bootstrap() is False
+    assert len(gets) == 1  # one GET, then held for BOOTSTRAP_RETRY_S
+    clock.now += lookups.BOOTSTRAP_RETRY_S + 1
+    up["ok"] = True
+    assert lk._load_bootstrap() is True and lk._bootstrap
+    clock.now += lookups.BOOTSTRAP_S + 1
+    up["ok"] = False
+    assert lk._load_bootstrap() is True  # the refresh failed: the table held still answers

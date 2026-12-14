@@ -39,6 +39,7 @@ BACKOFF_S = 300.0  # a registry not asked this long after a 429 without Retry-Af
 MAX_RETRY_AFTER_S = 3600.0  # a Retry-After longer than this is taken as this
 KEEP_S = 86_400.0  # an address is not asked again for a day; a failure is tried again after it
 BOOTSTRAP_S = 7 * 86_400.0  # IANA's bootstrap files are read again a week after
+BOOTSTRAP_RETRY_S = 300.0  # after a failed read, none again for this long (the table held meanwhile, if any)
 TIMEOUT_S = 20.0  # looking up stops this long after the tab was last asked (as the routes' tracing)
 GAP_S = 0.5  # the pause between two lookups
 MAX_KNOWN = 4096  # addresses kept in memory, the least recently looked up let go first
@@ -146,6 +147,7 @@ class Lookups:
         self._ranges: OrderedDict[tuple, dict] = OrderedDict()  # (first, last) as ints -> the network
         self._bootstrap: list[tuple] = []  # (network, its base URL, its registry's host)
         self._bootstrap_at = -math.inf
+        self._bootstrap_failed_at = -math.inf
         self._hosts: set[str] = set()
         self._limits: dict[str, Limit] = {}
         self._ptr_limit = Limit(((PTR_PER_S, 1.0),), self.clock)
@@ -324,15 +326,25 @@ class Lookups:
     def _load_bootstrap(self) -> bool:
         if self.clock() - self._bootstrap_at < BOOTSTRAP_S and self._bootstrap:
             return True
+        if self.clock() - self._bootstrap_failed_at < BOOTSTRAP_RETRY_S:
+            return bool(self._bootstrap)  # read lately and failed: the table held, else nothing, no new GET
+        found = self._read_bootstrap()
+        if found is None:
+            self._bootstrap_failed_at = self.clock()
+            return bool(self._bootstrap)  # an older table still answers
+        return True
+
+    def _read_bootstrap(self) -> list | None:
+        """The bootstrap files read and kept (their table), or None when one could not be read."""
         found, hosts = [], set()
         for url in self.bootstrap:
             self.asked["bootstrap"] += 1
             try:
                 status, _, doc, _ = _get(url)
-            except Exception:  # noqa: BLE001 - no bootstrap now: tried again at the next lookup
-                return False
+            except Exception:  # noqa: BLE001 - no bootstrap now: tried again after BOOTSTRAP_RETRY_S
+                return None
             if status != 200 or not isinstance(doc, dict):
-                return False
+                return None
             for service in doc.get("services") or ():
                 if not (isinstance(service, list) and len(service) == 2):
                     continue
@@ -349,7 +361,7 @@ class Lookups:
                         continue
         found.sort(key=lambda x: -x[0].prefixlen)  # the most specific first
         self._bootstrap, self._hosts, self._bootstrap_at = found, hosts, self.clock()
-        return True
+        return found
 
     def _network(self, address: str) -> tuple[dict, bool]:
         """(What RDAP says of the address's network, whether to try it later). Its range known: no question asked."""
