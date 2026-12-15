@@ -28,16 +28,19 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Set as AbstractSet
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 
 from .logbook import CURRENT
-from . import config, killswitch
+from . import config, killswitch, proc, provenance, spool
 from .sources.stream import PING, Notice
 
 LIVE_COINS =("BTC", "ETH", "SOL", "XRP", "ADA", "DOGE", "LTC", "LINK")
@@ -57,29 +60,37 @@ def active_watchlists(store) -> list:
     return store.kv_json(watchlists_key(store.active_profile()), [])
 
 
-class _Partial(AbstractSet):
+def _live_feeds():
+    from .sources.registry import live_feeds
+
+    return live_feeds()
+
+
+class _Dynamic:
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._all())
+
+    def __len__(self) -> int:
+        return len(self._all())
+
+
+class _Partial(_Dynamic, AbstractSet):
     """PARTIAL_FEEDS: one venue's bars, ranked last in a chart of all feeds: they show where no feed
     of the whole market has bars (IEX: the session under way until a sync downloads it; Blue Ocean:
     the overnight session, which the consolidated tape does not carry; live from Tiingo, the night
     under way). Declared by their plugins (Provider.partial, Live.partial), read each time."""
 
+    @staticmethod
+    def _all():
+        from .sources.registry import partial_feeds
+
+        return partial_feeds()
+
     def __contains__(self, name) -> bool:
-        from .sources.registry import partial_feeds
-
-        return name in partial_feeds()
-
-    def __iter__(self) -> Iterator[str]:
-        from .sources.registry import partial_feeds
-
-        return iter(partial_feeds())
-
-    def __len__(self) -> int:
-        from .sources.registry import partial_feeds
-
-        return len(partial_feeds())
+        return name in self._all()
 
 
-class _Labels(Mapping):
+class _Labels(_Dynamic, Mapping):
     """LIVE_LABELS: the live feeds, named by the plugin whose keys they stream on (the user,
     2026-10-30: "house all alpaca in alpaca"; "the source isn't blue ocean its alpaca w/ blue
     ocean"), as registry.label names a plugin's feeds: Alpaca's IEX stream, Tiingo's Blue Ocean
@@ -87,18 +98,10 @@ class _Labels(Mapping):
 
     @staticmethod
     def _all() -> dict[str, str]:
-        from .sources.registry import live_feeds
-
-        return {n: x.label for n, (_, x) in live_feeds().items() if x.label}
+        return {n: x.label for n, (_, x) in _live_feeds().items() if x.label}
 
     def __getitem__(self, name: str) -> str:
         return self._all()[name]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._all())
-
-    def __len__(self) -> int:
-        return len(self._all())
 
 
 PARTIAL_FEEDS: AbstractSet = _Partial()
@@ -176,9 +179,10 @@ def _settle(trades: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
     trades before it with its sequence number (in the batch here, in the store by the caller, before
     the standing ones are stored), never one after it: a correction that keeps its trade's id keeps
     its sequence number."""
+    if not any(t.get("withdrawn") for t in trades):
+        return list(trades), [], []
     standing: dict[int, list[dict]] = {}
-    gone: list[dict] = []
-    taken: list[dict] = []
+    gone, taken = [], []
     for t in trades:
         seq = int(t.get("sequence_number") or 0)
         if t.get("withdrawn"):
@@ -187,6 +191,31 @@ def _settle(trades: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
         else:
             standing.setdefault(seq, []).append(t)
     return [t for kept in standing.values() for t in kept], gone, taken
+
+
+def _is_plain(store, cls, method: str) -> bool:
+    return isinstance(store, cls) and getattr(type(store), method, None) is getattr(cls, method) and method not in store.__dict__
+
+
+def _write_coverages(store, spans: list[tuple[str, str, str, int, int, str]]) -> None:
+    """Record coverage spans, in one write transaction on a Store (avoiding one commit per symbol per flush)."""
+    if len(spans) > 1:
+        from .storage.common import write_transaction
+        from .storage.ledger import LedgerStore
+
+        if _is_plain(store, LedgerStore, "add_coverage"):
+            with write_transaction(store.conn):
+                for source, ticker, timespan, lo, hi, origin in spans:
+                    store._add_coverage(source, ticker.upper(), timespan, lo, hi, origin)
+            return
+    for span in spans:
+        store.add_coverage(*span)
+
+
+def _spawn(target, name: str, *args) -> threading.Thread:
+    t = threading.Thread(target=target, args=args, name=name, daemon=True)
+    t.start()
+    return t
 
 
 def stock_keys(settings) -> tuple[str, ...] | None:
@@ -200,16 +229,12 @@ def stock_keys(settings) -> tuple[str, ...] | None:
 
 def stock_stream():
     """The plugins' live stock stream (Alpaca's IEX), or None: the recorder runs one."""
-    from .sources.registry import live_feeds
-
-    return next((x for _, x in live_feeds().values() if x.asset == "stock" and x.stream is not None), None)
+    return next((x for _, x in _live_feeds().values() if x.asset == "stock" and x.stream is not None), None)
 
 
 def crypto_streams() -> tuple[str, ...]:
     """The plugins' live crypto streams, by name (Bitstamp's, Coinbase's): the recorder runs each."""
-    from .sources.registry import live_feeds
-
-    return tuple(n for n, (_, x) in live_feeds().items() if x.asset == "crypto" and x.stream is not None)
+    return tuple(n for n, (_, x) in _live_feeds().items() if x.asset == "crypto" and x.stream is not None)
 
 
 def _title(feed: str) -> str:
@@ -223,22 +248,18 @@ def _title(feed: str) -> str:
 def night_poller(settings):
     """The plugins' poller of a session no stream has (Tiingo's Blue Ocean nights), when it is
     polled here, or None."""
-    from .sources.registry import live_feeds
-
-    for _, x in live_feeds().values():
-        made = x.poller(settings) if x.poller else None
-        if made is not None:
-            return made
-    return None
+    return next((made for _, x in _live_feeds().values() if x.poller and (made := x.poller(settings)) is not None), None)
 
 
 def open_symbols(store, now_ms: int) -> list[str]:
     """The symbols open on a chart page now (noted within OPEN_FRESH_MS), most recently noted first."""
     opened = store.kv_json(OPEN_KEY, {})
-    opened = sorted(((at, t) for t, at in opened.items()
-                     if isinstance(at, (int, float)) and now_ms - at <= OPEN_FRESH_MS), reverse=True) \
-        if isinstance(opened, dict) else []
-    return [t.upper() for _, t in opened if isinstance(t, str) and 0 < len(t) <= 32]
+    if not isinstance(opened, dict):
+        return []
+    return [t.upper() for _, t in sorted(
+        ((at, t) for t, at in opened.items()
+         if isinstance(t, str) and 0 < len(t) <= 32 and isinstance(at, (int, float)) and now_ms - at <= OPEN_FRESH_MS),
+        reverse=True)]
 
 
 def wanted_stocks(store, now_ms: int, watchlists: bool = True) -> tuple[str, ...]:
@@ -248,11 +269,19 @@ def wanted_stocks(store, now_ms: int, watchlists: bool = True) -> tuple[str, ...
     out = open_symbols(store, now_ms)
     for lst in active_watchlists(store) if watchlists else ():
         out += (lst.get("tickers") or []) if isinstance(lst, dict) else []
+    cands = list(dict.fromkeys(t.upper() for t in out if isinstance(t, str) and 0 < len(t) <= 32))
+    if not cands:
+        return ()
     from .models import is_foreign
+    from .storage.watchlist import WatchlistStore
 
-    out = [t.upper() for t in out if isinstance(t, str) and 0 < len(t) <= 32]
     # US stocks alone: the streams are the US market's (a listing abroad, 7203.T, has none here)
-    stocks = (t for t in dict.fromkeys(out)
+    if _is_plain(store, WatchlistStore, "watchlist"):
+        us = {t for t, ex in store.conn.execute(
+            "SELECT DISTINCT ticker, exchange FROM watchlist WHERE ticker IN (SELECT value FROM json_each(?)) "
+            "AND (asset IS NULL OR asset='' OR asset='stock')", (json.dumps(cands),)) if not is_foreign(ex)}
+        return tuple(t for t in cands if t in us)[:MAX_STOCKS]
+    stocks = (t for t in cands
               if any(w["asset"] == "stock" and not is_foreign(w.get("exchange")) for w in store.watchlist(ticker=t)))
     return tuple(t for _, t in zip(range(MAX_STOCKS), stocks))
 
@@ -286,12 +315,9 @@ class Recorder:
     publications: object = field(default=None, repr=False)
 
     def __post_init__(self):
-        from .sources.registry import live_feeds
-
-        lives = live_feeds()
+        lives = _live_feeds()
         self.streams = [lives[s][1].stream(dynamic=self.selected_only) for s in self.sources] if self.coins else []
-        stocks = stock_stream()
-        if self.stock_keys is not None and stocks is not None:
+        if self.stock_keys is not None and (stocks := stock_stream()) is not None:
             self.streams.append(stocks.stream(*self.stock_keys))
         self._lock = threading.Lock()
         self._buffer: dict[tuple[str, str], list[dict]] = defaultdict(list)
@@ -302,6 +328,7 @@ class Recorder:
             self._status[self.boats.source] = {"connected": False, "pairs": {}, "polled": True}
         self._wanted: tuple[str, ...] = ()  # stock symbols to stream (wanted_stocks)
         self._wanted_coins: tuple[str, ...] = ()  # pairs to stream when following the charts (wanted_coins)
+        self._want_cache: dict[str, tuple[tuple[str, ...] | None, set[str]]] = {}
         self._subs: dict[str, dict[str, int]] = {s.source: {} for s in self.streams}  # symbol -> asked for since (ms)
         self._rules: dict[str, tuple[float, dict, str]] = {}  # feed -> (read at, its condition rules, their digest)
         self._derivations: dict[tuple[str, str, int, str | None], int] = {}  # (feed, symbol, day, rules digest) -> id
@@ -323,28 +350,38 @@ class Recorder:
         logging to the database's log (logs.log_to) unless `log` is given."""
         from .logs import log_to
 
-        extra = {"stop": stop} if stop is not None else {}
         return cls(settings.db_path, coins=settings.live_coins, stock_keys=stock_keys(settings), locks=locks,
                    log=log or log_to(settings.db_path), selected_only=settings.live_selected_only,
-                   boats=night_poller(settings), publications=settings, **extra)
+                   boats=night_poller(settings), publications=settings, **({"stop": stop} if stop is not None else {}))
 
     # -- streams ---------------------------------------------------------------------------
+    def _mark_disconnected(self, source: str, **status) -> None:
+        with self._lock:
+            self._since.pop(source, None)
+            self._subs[source] = {}
+            if status:
+                self._status[source].update(connected=False, **status)
+
     def _follow(self, stream, ws) -> bool:
         """Bring a stream's symbols in line with those wanted (once the server took the keys).
         False when none are wanted any more."""
         with self._lock:
-            want, have = set(self._wanted_for(stream)), self._subs[stream.source]
-            add, drop = want - set(have), set(have) - want
-        if not want:
-            return False
-        if stream.authed and (add or drop):
-            for m in stream.change(add, drop):
-                ws.send(m)
-            now = int(time.time() * 1000)
-            with self._lock:
-                for t in drop:
-                    have.pop(t, None)
-                have.update(dict.fromkeys(add, now))
+            raw = self._wanted_for(stream)
+            if not raw or not stream.authed:
+                return bool(raw)
+            have = self._subs[stream.source]
+            if self._want_cache.get(stream.source, (None,))[0] is not raw:
+                self._want_cache[stream.source] = (raw if type(raw) is tuple else None, set(raw))
+            want = self._want_cache[stream.source][1]
+            if have.keys() == want:
+                return True
+            add, drop = want - have.keys(), have.keys() - want
+        for m in stream.change(add, drop):
+            ws.send(m)
+        with self._lock:
+            for t in drop:
+                have.pop(t, None)
+            have.update(dict.fromkeys(add, int(time.time() * 1000)))
         return True
 
     def _run_stream(self, stream) -> None:
@@ -354,17 +391,11 @@ class Recorder:
             with Store(self.db_path) as store:  # kills are read and written from this thread: its own connection
                 self._stream_loop(stream, store)
         except Exception as e:  # noqa: BLE001 - shown down, not left "connected"; run() starts it again
-            with self._lock:
-                self._since.pop(stream.source, None)
-                self._subs[stream.source] = {}
-                self._status[stream.source].update(connected=False,
-                                                   error=f"stream stopped: {type(e).__name__}: {e}"[:200])
+            self._mark_disconnected(stream.source, error=f"stream stopped: {type(e).__name__}: {e}"[:200])
             self.log(f"live: the {stream.source} stream stopped ({type(e).__name__}: {e})")
 
     def _start_stream(self, stream) -> threading.Thread:
-        t = threading.Thread(target=self._run_stream, args=(stream,), daemon=True, name=f"live-{stream.source}")
-        t.start()
-        return t
+        return _spawn(self._run_stream, f"live-{stream.source}", stream)
 
     def _supervise(self, threads: dict, restarts: dict, now: float) -> None:
         """Start again each stream thread that ended while the recorder runs (an error got out of
@@ -398,34 +429,63 @@ class Recorder:
     def _killed(self, stream, store) -> bool:
         """Whether the stream is killed (killswitch): then it is shown so and waited on, a while.
         A kill that cannot be read (the database refused) counts as one until it can be."""
+        source = stream.source
         try:
-            k = killswitch.killed(store, stream.source, "live")
+            k = killswitch.killed(store, source, "live")
         except Exception as e:  # noqa: BLE001
             with self._lock:
-                self._status[stream.source].update(connected=False, error=f"kill state not read: {e}"[:200])
-            self.log(f"live: {stream.source}: its kill state could not be read ({type(e).__name__}: {e}); not connected")
+                self._status[source].update(connected=False, error=f"kill state not read: {e}"[:200])
+            self.log(f"live: {source}: its kill state could not be read ({type(e).__name__}: {e}); not connected")
             self.stop.wait(KILL_CHECK_SECONDS)
             return True
         with self._lock:
-            self._status[stream.source]["killed"] = k
+            self._status[source]["killed"] = k
             if k:
-                self._status[stream.source].update(
-                    connected=False, error=f"killed until {k['until'][11:16]} UTC: {k['why']}"[:200])
+                self._status[source].update(connected=False, error=f"killed until {k['until'][11:16]} UTC: {k['why']}"[:200])
         if k:
-            left = (datetime.fromisoformat(k["until"]) - datetime.now(timezone.utc)).total_seconds()
-            self.stop.wait(max(1.0, min(KILL_CHECK_SECONDS, left)))
+            self.stop.wait(max(1.0, min(KILL_CHECK_SECONDS, (datetime.fromisoformat(k["until"]) - datetime.now(timezone.utc)).total_seconds())))
         return bool(k)
 
+    def _pump_stream(self, stream, ws, dynamic: bool) -> None:
+        source = stream.source
+        misses = pongs = 0
+        self._heard[source] = int(time.time() * 1000)
+        while not self.stop.is_set():
+            if dynamic and not self._follow(stream, ws):
+                self._mark_disconnected(source, error=None, idle=True)  # none wanted any more: the connection is closed
+                self.log(f"live: {source} closed: nothing of it open on a chart")
+                return
+            try:
+                raw = ws.recv()
+            except socket.timeout:
+                if getattr(ws, "pongs", 0) != pongs:  # the server answered the last ping
+                    pongs, misses, self._heard[source] = ws.pongs, 0, int(time.time() * 1000)
+                misses += 1
+                if not stream.keepalive or misses > 2:
+                    raise ConnectionError("no messages")
+                ws.ping() if stream.keepalive == PING else ws.send(stream.keepalive)
+                continue
+            misses, self._heard[source] = 0, int(time.time() * 1000)
+            try:
+                trades = stream.parse(json.loads(raw))
+            except Notice as e:
+                self.log(f"live: {source}: {e}")
+                with self._lock:
+                    self._status[source]["error"] = str(e)[:200]
+                continue
+            if trades:
+                with self._lock:
+                    for ticker, t in trades:
+                        self._buffer[(source, ticker)].append(t)
+
     def _stream_loop(self, stream, store) -> None:
-        backoff, failures = 1.0, 0
-        flaps = killswitch.Flapping()
-        dynamic = getattr(stream, "dynamic", False)
+        source, dynamic = stream.source, getattr(stream, "dynamic", False)
+        backoff, failures, flaps = 1.0, 0, killswitch.Flapping()
         while not self.stop.is_set():
             if self._killed(stream, store):
                 continue
             if dynamic and not self._wanted_for(stream):  # nothing to stream: no connection
-                with self._lock:
-                    self._status[stream.source].update(connected=False, error=None, idle=True)
+                self._mark_disconnected(source, error=None, idle=True)
                 self.stop.wait(WANT_SECONDS)
                 continue
             ws, connected_at = None, None
@@ -435,91 +495,49 @@ class Recorder:
                 for m in stream.subscribe(() if dynamic else self.coins):
                     ws.send(m)
                 with self._lock:
-                    self._since[stream.source] = int(time.time() * 1000)
-                    self._status[stream.source].update(connected=True, since=datetime.now(timezone.utc).isoformat(),
-                                                       error=None, idle=False)
+                    self._since[source] = int(time.time() * 1000)
+                    self._status[source].update(connected=True, since=datetime.now(timezone.utc).isoformat(),
+                                                error=None, idle=False)
                 what = "stocks" if stream.asset == "stock" else "coins open on a chart" if dynamic else f"{len(self.coins)} coins"
-                self.log(f"live: {stream.source} connected ({what})")
-                self._record(store.feed_event, stream.source, "live", "connected")
-                misses, pongs = 0, 0
-                self._heard[stream.source] = int(time.time() * 1000)
-                while not self.stop.is_set():
-                    if dynamic and not self._follow(stream, ws):
-                        with self._lock:  # none wanted any more: the connection is closed
-                            self._since.pop(stream.source, None)
-                            self._subs[stream.source] = {}
-                            self._status[stream.source].update(connected=False, error=None, idle=True)
-                        self.log(f"live: {stream.source} closed: nothing of it open on a chart")
-                        break
-                    try:
-                        raw = ws.recv()
-                    except socket.timeout:
-                        if getattr(ws, "pongs", 0) != pongs:  # the server answered the last ping
-                            pongs, misses = ws.pongs, 0
-                            self._heard[stream.source] = int(time.time() * 1000)
-                        misses += 1
-                        if not stream.keepalive or misses > 2:
-                            raise ConnectionError("no messages")
-                        ws.ping() if stream.keepalive == PING else ws.send(stream.keepalive)
-                        continue
-                    misses = 0
-                    self._heard[stream.source] = int(time.time() * 1000)
-                    try:
-                        trades = stream.parse(json.loads(raw))
-                    except Notice as e:
-                        self.log(f"live: {stream.source}: {e}")
-                        with self._lock:
-                            self._status[stream.source]["error"] = str(e)[:200]
-                        continue
-                    if trades:
-                        with self._lock:
-                            for ticker, t in trades:
-                                self._buffer[(stream.source, ticker)].append(t)
+                self.log(f"live: {source} connected ({what})")
+                self._record(store.feed_event, source, "live", "connected")
+                self._pump_stream(stream, ws, dynamic)
             except Exception as e:  # noqa: BLE001 - any error: down, logged, tried again (a dead thread stayed "connected")
                 if not isinstance(e, (OSError, ConnectionError, ValueError, KeyError)):
                     e = ConnectionError(f"{type(e).__name__}: {e}")
-                held = connected_at is not None and time.monotonic() - connected_at >= STABLE_SECONDS
-                if held:
+                now = time.monotonic()
+                elapsed = None if connected_at is None else now - connected_at
+                if (held := elapsed is not None and elapsed >= STABLE_SECONDS):
                     backoff, failures = 1.0, 0  # it had been working: a new failure, not more of the same
                 failures += 1
                 refused = killswitch.is_refusal(e)
-                if connected_at is not None or refused:
-                    self._record(store.feed_event, stream.source, "live", "refused" if refused else "dropped",
-                                 seconds=round(time.monotonic() - connected_at, 1) if connected_at is not None else None,
-                                 detail=str(e))
+                if elapsed is not None or refused:
+                    self._record(store.feed_event, source, "live", "refused" if refused else "dropped",
+                                 seconds=round(elapsed, 1) if elapsed is not None else None, detail=str(e))
                 # A flap is a connection the server took and then dropped; one never made (no network,
                 # DNS) is not the server saying no: it only waits longer each time (backoff below).
-                flapped = connected_at is not None and not held and flaps.drop(time.monotonic())
+                flapped = elapsed is not None and not held and flaps.drop(now)
                 if not self.stop.is_set() and (refused or flapped):
                     why = str(e) if refused else (f"{killswitch.FLAP_LIMIT} connections dropped within "
                                                   f"{STABLE_SECONDS:.0f} s of connecting, the last: {e}")
-                    kill = self._record(killswitch.strike, store, stream.source, "live", why, log=self.log)
-                    with self._lock:
-                        self._since.pop(stream.source, None)
-                        self._subs[stream.source] = {}
+                    kill = self._record(killswitch.strike, store, source, "live", why, log=self.log)
+                    self._mark_disconnected(source, **({"error": f"off (kill not recorded): {why}"[:200]} if kill is None else {}))
                     flaps.clear()
                     backoff, failures = 1.0, 0
                     if kill is None:  # the kill could not be written: this stream stays off all the same
-                        with self._lock:
-                            self._status[stream.source].update(connected=False, error=f"off (kill not recorded): {why}"[:200])
                         self.stop.wait(killswitch.KILL_MINUTES[0] * 60)
                     continue  # the top of the loop waits the kill out
-                with self._lock:
-                    self._since.pop(stream.source, None)
-                    self._subs[stream.source] = {}
-                    self._status[stream.source].update(connected=False, error=str(e)[:200], failures=failures)
+                self._mark_disconnected(source, error=str(e)[:200], failures=failures)
                 if not self.stop.is_set():
                     wait = max(backoff, getattr(e, "wait", 0))
-                    self.log(f"live: {stream.source} disconnected ({e}); again in {wait:.0f} s"
+                    self.log(f"live: {source} disconnected ({e}); again in {wait:.0f} s"
                              + (f" ({failures} failures in a row)" if failures > 1 else ""))
                     self.stop.wait(wait)
                     backoff = min(MAX_BACKOFF, backoff * 2)
             finally:
                 if ws is not None:
-                    try:
+                    with suppress(OSError):
                         ws.close()
-                    except OSError:
-                        pass
 
     def set_wanted(self, tickers: tuple[str, ...], coins: tuple[str, ...] | None = None) -> None:
         """The stocks to stream, and (following the charts) the pairs."""
@@ -535,56 +553,54 @@ class Recorder:
     def _derivation(self, store, stream, ticker: str, day: int, rules: dict, digest: str | None) -> int:
         """The derivation record of a symbol's bars built on one UTC day (`day`: the bars' own, not
         the flush's) by one set of condition rules (`digest`; None for a stream without them)."""
-        from . import provenance
-
         key = (stream.source, ticker, day, digest)
-        if key not in self._derivations:
-            settings = {"steps": ["second", "minute"], "live": True, "flush_seconds": FLUSH_SECONDS,
-                        "method": getattr(stream, "method", "trades from the exchange's public stream; bars rebuilt "
-                                          "as trades arrive (a forming bar changes until it closes)")}
-            if digest is not None:
-                settings |= {"rules": digest, "rule_count": len(rules)}
-            self._derivations[key] = provenance.record(store, "bars-from-ticks", f"{stream.source}:{ticker}", settings,
-                                                       {"stream": stream.url, "ticks": f"{stream.source}:{ticker}"},
-                                                       (day * DAY_MS, (day + 1) * DAY_MS))
+        if (did := self._derivations.get(key)) is not None:
+            return did
+        settings = {"steps": ["second", "minute"], "live": True, "flush_seconds": FLUSH_SECONDS,
+                    "method": getattr(stream, "method", "trades from the exchange's public stream; bars rebuilt "
+                                      "as trades arrive (a forming bar changes until it closes)")}
+        if digest is not None:
+            settings |= {"rules": digest, "rule_count": len(rules)}
+        self._derivations[key] = provenance.record(
+            store, "bars-from-ticks", f"{stream.source}:{ticker}", settings,
+            {"stream": stream.url, "ticks": f"{stream.source}:{ticker}"}, (day * DAY_MS, (day + 1) * DAY_MS))
         return self._derivations[key]
 
     def _tape_rules(self, store, feed: str) -> tuple[dict, str]:
         """The trade condition rules (ticks.py) a feed's stock bars are built by, reread hourly, and
         their digest (what a derivation records of them)."""
-        from . import provenance
-
         at, rules, digest = self._rules.get(feed, (0.0, {}, ""))
-        if not at or time.monotonic() - at > RULES_SECONDS:
-            rules = store.condition_rules(feed)
-            self._rules[feed] = (time.monotonic(), rules, provenance.digest(sorted(rules.items())))
-        return self._rules[feed][1], self._rules[feed][2]
+        if at and time.monotonic() - at <= RULES_SECONDS:
+            return rules, digest
+        rules = store.condition_rules(feed)
+        digest = provenance.digest(sorted(rules.items()))
+        self._rules[feed] = (time.monotonic(), rules, digest)
+        return rules, digest
 
     def _streamed(self, stream, since_ms: int, subs: dict[str, int]) -> dict[str, int]:
         """{symbol: streamed since (ms)} of a connected stream."""
         if getattr(stream, "dynamic", False):
-            return {t: max(since_ms, at) for t, at in subs.items() if t in stream.confirmed}
+            confirmed = stream.confirmed
+            return {t: max(since_ms, at) for t, at in subs.items() if t in confirmed}
         return {f"{c}USD": since_ms for c in self.coins}
 
     def flush(self, store, now_ms: int | None = None) -> int:
         """Store the trades received since the last flush (and remove those withdrawn), enter the
         connected spans in the ledger, rebuild the affected bars, and beat the heartbeat. Returns
         trades stored."""
-        from .ticks import build_bars
-
         now_ms = now_ms or int(time.time() * 1000)
         with self._lock:
-            batch, self._buffer = self._buffer, defaultdict(list)
-            since = dict(self._since)
-            heard = dict(self._heard)
-            subs = {k: dict(v) for k, v in self._subs.items()}
+            batch, self._buffer = (self._buffer, defaultdict(list)) if self._buffer else ({}, self._buffer)
+            since, heard = dict(self._since), dict(self._heard)
+            subs = {k: dict(v) for k, v in self._subs.items() if v}
         try:
             return self._store(store, batch, since, heard, subs, now_ms)
         except Exception:
-            with self._lock:  # kept for the next flush (a locked database, say), ahead of what came since
-                for key, trades in batch.items():
-                    self._buffer[key][:0] = trades
-                self._shed()
+            if batch:
+                with self._lock:  # kept for the next flush (a locked database, say), ahead of what came since
+                    for key, trades in batch.items():
+                        self._buffer[key][:0] = trades
+                    self._shed()
             raise
 
     def _shed(self) -> int:
@@ -596,12 +612,12 @@ class Recorder:
         if total <= cap:
             return 0
         excess, dropped, newest = total - cap, 0, {}
-        for (source, ticker), trades in sorted(self._buffer.items(), key=lambda kv: -len(kv[1])):
+        for (source, _), trades in sorted(self._buffer.items(), key=lambda kv: -len(kv[1])):
             n = min(len(trades), -(-excess * len(trades) // total))  # this pair's share, rounded up
             if n:
-                cut = trades[:n]
-                newest[source] = max(newest.get(source, 0), max(t["sip_timestamp"] for t in cut) // 1_000_000 + 1)
-                self._buffer[(source, ticker)] = trades[n:]
+                newest[source] = max(newest.get(source, 0),
+                                     max(t["sip_timestamp"] for t in islice(trades, n)) // 1_000_000 + 1)
+                del trades[:n]
                 dropped += n
         for source, ms in newest.items():
             if source in self._since:
@@ -611,103 +627,101 @@ class Recorder:
                  f"(at most {cap:,}, {MAX_BUFFERED_BYTES // 2**20} MB, are held); that time is left for the sync to download")
         return dropped
 
-    def _store(self, store, batch, since, heard, subs, now_ms) -> int:
+    def _build_bars(self, store, batch, bounds, streams, streamed, now_ms: int, coverages: list):
         from .ticks import build_bars
 
-        stored = 0
-        streams = {s.source: s for s in self.streams}
-        withdrawn: dict[tuple[str, str], list[int]] = {}  # the times (ns) of the stored trades taken out
-        self.end_pulls(store, before_ms=now_ms)  # the minutes that are over: closed and audited
-        for (source, ticker), trades in batch.items():
-            standing, gone, taken = _settle(trades)
-            if gone:  # first: a correction that keeps its trade's id must not go with the original
-                since_ns = min(t["sip_timestamp"] for t in trades) - DAY_MS * 1_000_000
-                withdrawn[(source, ticker)] = store.withdraw_trades(source, ticker, gone, since_ns, taken)
-            if standing:
-                stored += self._cached(store, source, streams.get(source), now_ms, store.upsert_trades, source, ticker,
-                                       standing)
-        streamed = {source: self._streamed(streams[source], start, subs.get(source, {})) for source, start in since.items()}
-        for source, start in since.items():
-            end = min(now_ms, heard.get(source, start) + HEARD_SLACK_MS)  # not past the last time it was heard
-            for ticker, t0 in streamed[source].items():
-                if t0 < end:
-                    store.add_coverage(source, ticker, "trades", t0, end)
-        for (source, ticker), trades in batch.items():
-            stream = streams[source]
-            lo_ns = min([t["sip_timestamp"] for t in trades] + withdrawn.get((source, ticker), []))
-            gone = sum(1 for t in trades if t.get("withdrawn"))
-            lo = lo_ns // 1_000_000 // 60_000 * 60_000  # the minute it starts in
+        dids: set[int] = set()
+        updates: list[tuple[str, str, int, dict | None]] = []
+        for (source, ticker), (lo_ts, hi_ts, gone) in bounds.items():
+            trades, stream = batch[(source, ticker)], streams[source]
+            lo = lo_ts // 60_000_000_000 * 60_000  # the minute it starts in
             if gone:  # a bar whose only trades were withdrawn must go
                 store.drop_built_between(source, ticker, ("second", "minute"), lo, now_ms)
             # up to the newest trade of the batch too: an exchange clock ahead of this one's must not
             # leave a trade out of its minute (the next flush starts at its own first trade's minute)
-            hi_ns = max(now_ms * 1_000_000, max(t["sip_timestamp"] for t in trades) + 1)
-            ticks = store.trades_between(source, ticker, lo * 1_000_000, hi_ns)
+            ticks = store.trades_between(source, ticker, lo * 1_000_000, max(now_ms * 1_000_000, hi_ts + 1))
             rules, digest = self._tape_rules(store, source) if getattr(stream, "tape_rules", False) else ({}, None)
-            prior = store.close_before(source, ticker, "minute", lo)  # an odd-lot-only first minute keeps it
+            # an odd-lot-only first minute keeps the previous close; without trade rules every trade sets open/close
+            prior = store.close_before(source, ticker, "minute", lo) if rules and not ticks.empty else None
             heard_from = streamed.get(source, {}).get(ticker)
-            dids = set()
             for step, timespan in ((1_000_000_000, "second"), (60_000_000_000, "minute")):
-                bars, _ = build_bars(ticks, step, rules, prior_close=prior)
-                days: dict[int, list[dict]] = defaultdict(list)  # a batch over midnight (UTC): each day's record
-                for b in bars:
-                    days[b["t"] // DAY_MS].append(b)
-                for day, part in days.items():
-                    did = self._derivation(store, stream, ticker, day, rules, digest)
-                    self._built[did] += store.upsert_built_bars(source, ticker, timespan, 1, part, did)
-                    dids.add(did)
+                if not ticks.empty and (bars := build_bars(ticks, step, rules, prior_close=prior)[0]):
+                    if (day0 := bars[0]["t"] // DAY_MS) == bars[-1]["t"] // DAY_MS:
+                        parts = ((day0, bars),)
+                    else:
+                        days: dict[int, list[dict]] = defaultdict(list)  # a batch over midnight (UTC): each day's record
+                        for b in bars:
+                            days[b["t"] // DAY_MS].append(b)
+                        parts = days.items()
+                    for day, part in parts:
+                        did = self._derivation(store, stream, ticker, day, rules, digest)
+                        if (added := store.upsert_built_bars(source, ticker, timespan, 1, part, did)) or did not in self._built:
+                            self._built[did] += added
+                            dids.add(did)
                 # held from the first whole bar heard: a bar the stream joined partway through is built
                 # of the trades heard and shown, never claimed whole (it was, from the minute's start,
                 # and baddata.inconsistent judged the feed's own minute by those seconds and pruned it).
                 # Not streamed (gone since): the sync's to download.
                 if heard_from is not None:
-                    whole = -(-heard_from // (step // 1_000_000)) * (step // 1_000_000)
-                    if max(lo, whole) < now_ms:
-                        store.add_coverage(source, ticker, timespan, max(lo, whole), now_ms, origin="ticks")
-            for did in dids:
-                store.set_derivation_rows(did, self._built[did])
-            self._touched.add(ticker)
-            last = next((t for t in reversed(trades) if not t.get("withdrawn")), None)
-            with self._lock:
-                pair = self._status[source]["pairs"].setdefault(ticker, {"trades": 0})
-                pair["trades"] += len(trades) - 2 * gone
-                if last:
-                    pair["last"] = last["sip_timestamp"] // 1_000_000
-                    pair["price"] = last["price"]
+                    step_ms = step // 1_000_000
+                    if (start := max(lo, -(-heard_from // step_ms) * step_ms)) < now_ms:
+                        coverages.append((source, ticker, timespan, start, now_ms, "ticks"))
+            last = trades[-1] if not gone else next((t for t in reversed(trades) if not t.get("withdrawn")), None)
+            updates.append((source, ticker, len(trades) - 2 * gone, last))
+        return dids, updates
+
+    def _store(self, store, batch, since, heard, subs, now_ms) -> int:
+        stored, streams, bounds = 0, {s.source: s for s in self.streams}, {}
+        self.end_pulls(store, before_ms=now_ms)  # the minutes that are over: closed and audited
+        for (source, ticker), trades in batch.items():
+            ts = [t["sip_timestamp"] for t in trades]
+            lo_ts, hi_ts = min(ts), max(ts)
+            standing, gone, taken = _settle(trades)
+            if gone:  # first: a correction that keeps its trade's id must not go with the original
+                lo_ts = min(lo_ts, min(store.withdraw_trades(source, ticker, gone, lo_ts - DAY_MS * 1_000_000, taken), default=lo_ts))
+            bounds[(source, ticker)] = (lo_ts, hi_ts, len(gone))
+            if standing:
+                stored += self._cached(store, source, streams.get(source), now_ms, store.upsert_trades, source, ticker, standing)
+        streamed = {source: self._streamed(streams[source], start, subs.get(source, {})) for source, start in since.items()}
+        coverages = [(s, t, "trades", t0, end, "download") for s, start in since.items()
+                     for end in (min(now_ms, heard.get(s, start) + HEARD_SLACK_MS),)  # not past the last time it was heard
+                     for t, t0 in streamed[s].items() if t0 < end]
+        dids, updates = self._build_bars(store, batch, bounds, streams, streamed, now_ms, coverages) if bounds else ((), ())
+        _write_coverages(store, coverages)
+        for did in dids:
+            store.set_derivation_rows(did, self._built[did])
         with self._lock:
+            for source, ticker, delta, last in updates:
+                self._touched.add(ticker)
+                pair = self._status[source]["pairs"].setdefault(ticker, {"trades": 0})
+                pair["trades"] += delta
+                if last:
+                    pair.update(last=last["sip_timestamp"] // 1_000_000, price=last["price"])
             for s in self.streams:
                 if getattr(s, "dynamic", False):
-                    st = self._status[s.source]
-                    st["symbols"] = sorted(set(subs.get(s.source, {})) & s.confirmed)
+                    st, cur = self._status[s.source], subs.get(s.source, {})
+                    st["symbols"] = sorted(cur.keys() & s.confirmed)
                     # only those streamed now: the status (written each flush) grew with every symbol ever opened
-                    st["pairs"] = {t: v for t, v in st.get("pairs", {}).items() if t in subs.get(s.source, {})}
-            status = json.loads(json.dumps(self._status))
-            wanted = list(self._wanted)
-            coins = [t[:-3] for t in self._wanted_coins] if self.selected_only else list(self.coins)
+                    st["pairs"] = {t: v for t, v in st.get("pairs", {}).items() if t in cur}
+            payload = json.dumps({"at": now_ms, "coins": [t[:-3] for t in self._wanted_coins] if self.selected_only else list(self.coins),
+                                  "stocks": list(self._wanted), "streams": self._status, "selectedOnly": self.selected_only})
         store.kv_set(RECORDER_KEY, datetime.now(timezone.utc).isoformat(timespec="seconds"))
-        store.kv_set(STATUS_KEY, json.dumps({"at": now_ms, "coins": coins, "stocks": wanted, "streams": status,
-                                             "selectedOnly": self.selected_only}))
+        store.kv_set(STATUS_KEY, payload)
         return stored
 
     # -- through the fetch cache (1.82.0: PULL_MS) ----------------------------------------------------------
     def _pull_of(self, store, source: str, stream, now_ms: int):
         """The pull this minute's trades of a feed go into, opened with its first write (None: written without
         the cache: none is kept here, or the cache could not take them this minute)."""
-        from . import auditing, spool
-
-        minute = now_ms // PULL_MS
-        had = self._pulls.get(source)
-        if had is not None:
+        if (had := self._pulls.get(source)) is not None:
             return had[0]
+        minute = now_ms // PULL_MS
         if self._uncached.get(source, -1) >= minute:
             return None
-        try:
-            one = auditing.held_open(store, source, "live", log=self.log, asset=getattr(stream, "asset", None),
-                                     timespan="trades", start_ms=minute * PULL_MS, end_ms=(minute + 1) * PULL_MS)
-        except spool.CacheFailed as e:  # at its cap (CacheFull), or its ledger refused: this minute goes without it
-            self._uncached[source] = minute
-            self.log(f"live: {source}: trades written without the fetch cache this minute ({e})")
-            return None
+        from . import auditing
+
+        one = auditing.held_open(store, source, "live", log=self.log, asset=getattr(stream, "asset", None),
+                                 timespan="trades", start_ms=minute * PULL_MS, end_ms=(minute + 1) * PULL_MS)
         if one is not None:
             self._pulls[source] = (one, minute)
         return one
@@ -718,41 +732,36 @@ class Recorder:
         the pull grew) ends the pull as cut and the trades are written without it, until the next minute: a stream
         cannot be asked again, so the recorder never waits for the auditors as a feed's run does. A database that
         refuses the write leaves the pull open: the flush keeps the trades and writes them into it again."""
-        from . import spool
-
-        pull = self._pull_of(store, source, stream, now_ms)
-        if pull is None:
-            return write(*args)
         try:
+            if (pull := self._pull_of(store, source, stream, now_ms)) is None:
+                return write(*args)
             with spool.opened(pull):
                 return write(*args)
-        except spool.CacheFailed as e:
+        except spool.CacheFailed as e:  # at its cap (CacheFull), or its ledger refused: this minute goes without it
             self._end_pull(store, source, "cut", f"{type(e).__name__}: {e}")
             self._uncached[source] = now_ms // PULL_MS
             self.log(f"live: {source}: trades written without the fetch cache this minute ({e})")
             return write(*args)  # (one written already and refused only by the ledger: the same rows again)
 
     def _end_pull(self, store, source: str, state: str = "complete", note: str = "") -> None:
-        from . import auditing
+        if (had := self._pulls.pop(source, None)) is not None:
+            from . import auditing
 
-        had = self._pulls.pop(source, None)
-        if had is not None:
             auditing.end(store, had[0], state, note, log=self.log)
 
     def end_pulls(self, store, before_ms: int | None = None) -> None:
         """The feeds' pulls whose minute is over before `before_ms` (all of them: None, as the recorder stops)
         closed as complete and audited (the auditor's policy). One a crash left open is closed as cut by the next
         recorder's start (auditing.recover), its trades files loaded without asking anything again."""
+        cutoff = None if before_ms is None else before_ms // PULL_MS
         for source, (_, minute) in list(self._pulls.items()):
-            if before_ms is None or minute < before_ms // PULL_MS:
+            if cutoff is None or minute < cutoff:
                 self._end_pull(store, source)
 
     def settle_cache(self, store) -> None:
         """At the start: what an earlier recorder left in the fetch cache (a crash in the middle of a minute) closed
         and its trades loaded (auditing.recover), then the feeds' pulls not audited yet audited. A database busy
         just then leaves it to the next start or to the auditors' own process."""
-        import sqlite3
-
         from . import auditing
 
         if not auditing.cache_on():
@@ -770,8 +779,6 @@ class Recorder:
         """1.109.0 (item 14): this recorder's own minutes in the fetch cache not audited yet (its feeds' live pulls),
         audited now for at most `budget_s` a feed, whatever the policy's audit-on-update says (AUDIT_SECONDS). A
         database busy just then leaves them to the next time. Returns the pulls audited."""
-        import sqlite3
-
         from . import auditing
 
         if not auditing.cache_on():
@@ -788,54 +795,58 @@ class Recorder:
     def run(self) -> None:
         from .storage import Store
 
+        mono = time.monotonic()
         threads = {s.source: self._start_stream(s) for s in self.streams}
-        restarts = {s.source: {"wait": RESTART_SECONDS, "at": None, "started": time.monotonic()} for s in self.streams}
+        restarts = {s.source: {"wait": RESTART_SECONDS, "at": None, "started": mono} for s in self.streams}
         # streams whose symbols change, or the poller of Blue Ocean's nights (it follows the charts)
         follows = any(getattr(s, "dynamic", False) for s in self.streams) or self.boats is not None
-        boats, boats_at = self._start_boats(), time.monotonic()
-        pubs, pubs_at = self._start_publications(), time.monotonic()
+        boats, boats_at = self._start_boats(), mono
+        pubs, pubs_at = self._start_publications(), mono
         # the one process that opens tick files in bars-only mode: it records the streams' trades
         with Store(self.db_path, ticks=True) as store:
             self.settle_cache(store)
-            total, last_log, last_derive, last_want, last_lock = 0, time.time(), time.time(), 0.0, time.time()
-            last_audit = time.time()
-            next_reap = time.time() + FIRST_REAP_SECONDS
+            now = time.time()
+            total, last_want = 0, 0.0
+            last_log = last_derive = last_lock = last_audit = now
+            next_reap = now + FIRST_REAP_SECONDS
             while True:
-                if self.locks and time.time() >= next_reap:  # the lock holder: one recorder, strictly
-                    next_reap = time.time() + REAP_SECONDS
+                now = time.time()
+                if self.locks and now >= next_reap:  # the lock holder: one recorder, strictly
+                    next_reap = now + REAP_SECONDS
                     if self.holds_locks():  # one that lost its lock ends nobody: it stops (below)
                         reap_strays(self.log)
-                if self.locks and time.time() - last_lock > LOCK_CHECK_SECONDS:
-                    last_lock = time.time()
+                if self.locks and now - last_lock > LOCK_CHECK_SECONDS:
+                    last_lock = now
                     if not self.holds_locks():
                         self.log("live: another recorder holds this one's lock now; stopping")
                         self.stop.set()
                 try:
-                    self._supervise(threads, restarts, time.monotonic())  # a stream thread that ended: again
-                    if boats is not None and not boats.is_alive() and time.monotonic() - boats_at > MAX_BACKOFF:
-                        boats, boats_at = self._start_boats(), time.monotonic()  # the poller's thread ended: again
-                    if pubs is not None and not pubs.is_alive() and time.monotonic() - pubs_at > MAX_BACKOFF:
-                        pubs, pubs_at = self._start_publications(), time.monotonic()
-                    if follows and time.time() - last_want > WANT_SECONDS:
-                        now_ms = int(time.time() * 1000)
+                    mono = time.monotonic()
+                    self._supervise(threads, restarts, mono)  # a stream thread that ended: again
+                    if boats is not None and not boats.is_alive() and mono - boats_at > MAX_BACKOFF:
+                        boats, boats_at = self._start_boats(), mono  # the poller's thread ended: again
+                    if pubs is not None and not pubs.is_alive() and mono - pubs_at > MAX_BACKOFF:
+                        pubs, pubs_at = self._start_publications(), mono
+                    if follows and now - last_want > WANT_SECONDS:
+                        now_ms = int(now * 1000)
                         self.set_wanted(wanted_stocks(store, now_ms, watchlists=not self.selected_only),
                                         wanted_coins(store, now_ms, self.coins) if self.selected_only else None)
                         last_want = time.time()
                     if self.stop.wait(FLUSH_SECONDS):
                         break
                     total += self.flush(store)
-                    if time.time() - last_derive > DERIVE_SECONDS:
+                    if (now := time.time()) - last_derive > DERIVE_SECONDS:
                         self.derive_recorded(store)
                         last_derive = time.time()
-                    if time.time() - last_audit > AUDIT_SECONDS:
-                        last_audit = time.time()
+                    if now - last_audit > AUDIT_SECONDS:
+                        last_audit = now
                         self.audit_own(store)
                 except Exception as e:  # noqa: BLE001 - a locked database, say: logged, the trades kept, tried again
                     self.log(f"live: {type(e).__name__}: {e}; trying again")
                     self.stop.wait(FLUSH_SECONDS)
-                if time.time() - last_log > 600:
+                if (now := time.time()) - last_log > 600:
                     self.log(f"live: {total:,} trades recorded in the last 10 min")
-                    total, last_log = 0, time.time()
+                    total, last_log = 0, now
             try:
                 self.flush(store)
             except Exception as e:  # noqa: BLE001
@@ -848,9 +859,9 @@ class Recorder:
         what the sync's backfill changed, 0.5 to 1 GB a minute with no stream connected; the sync
         builds what it downloads itself.) Returns bars built."""
         with self._lock:  # the poller's thread adds to it too
+            if not self._touched:
+                return 0
             touched, self._touched = self._touched, set()
-        if not touched:
-            return 0
         from . import derive
 
         sources = {s.source for s in self.streams} | ({self.boats.source} if self.boats is not None else set())
@@ -862,11 +873,7 @@ class Recorder:
 
     # -- the publisher plugins (publications.py) --------------------------------------------------------
     def _start_publications(self) -> threading.Thread | None:
-        if self.publications is None:
-            return None
-        t = threading.Thread(target=self._publications_loop, name="publications", daemon=True)
-        t.start()
-        return t
+        return None if self.publications is None else _spawn(self._publications_loop, "publications")
 
     def _publications_loop(self) -> None:
         """The publishers' due feeds, each on its own schedule (the FOMC's 2:00 p.m. statement read
@@ -875,7 +882,7 @@ class Recorder:
         when the saved keys change (a contact set), with the plans the scans found; settings that do
         not load keep the ones before. Nothing here ends the thread but the recorder stopping: a
         file that will not open is logged and tried again."""
-        from . import claims, config, gov, publications, sourcing
+        from . import claims, gov, publications, sourcing
         from .storage import Store
 
         settings, saved = self.publications, config.saved_user_keys()
@@ -887,16 +894,14 @@ class Recorder:
                         while not self.stop.is_set():
                             wait = publications.STEP_MAX_S
                             try:
-                                now_saved = config.saved_user_keys()
-                                if now_saved != saved:
+                                if (now_saved := config.saved_user_keys()) != saved:
                                     saved = now_saved  # taken first: a save landing during the load is seen next pass
                                     try:
                                         settings = sourcing.apply_detected(config.load_settings())
                                     except Exception as e:  # noqa: BLE001 - a bad value saved: the settings before stand
                                         self.log(f"live: publications: the saved settings did not load ({e}); "
                                                  "the ones before are kept")
-                                held = publications.take_reader(self.db_path)
-                                if held is not None:
+                                if (held := publications.take_reader(self.db_path)) is not None:
                                     try:
                                         wait = publications.Reader(gdb, settings, store, log=self.log).step(
                                             datetime.now(timezone.utc))
@@ -913,11 +918,7 @@ class Recorder:
 
     # -- the night polled (night_poller: Tiingo's Blue Ocean nights) ---------------------------------
     def _start_boats(self) -> threading.Thread | None:
-        if self.boats is None:
-            return None
-        t = threading.Thread(target=self._boats_loop, name="boats-live", daemon=True)
-        t.start()
-        return t
+        return None if self.boats is None else _spawn(self._boats_loop, "boats-live")
 
     def _boats_loop(self) -> None:
         """The poller's own thread and connection to the database: its requests wait on Tiingo's
@@ -932,8 +933,8 @@ class Recorder:
             while not self.stop.is_set():
                 wait = BOATS_IDLE_SECONDS
                 try:
-                    if self.publications is not None and time.monotonic() - limits_at >= BOATS_LIMITS_SECONDS:
-                        limits_at = time.monotonic()  # a lower limit a sync's scan found since: kept from now on
+                    if self.publications is not None and (mono := time.monotonic()) - limits_at >= BOATS_LIMITS_SECONDS:
+                        limits_at = mono  # a lower limit a sync's scan found since: kept from now on
                         from .sources.registry import rate_window
 
                         if hasattr(p.client, "tighten") and p.client.tighten(*rate_window(p.account, self.publications)):
@@ -960,33 +961,31 @@ class Recorder:
         longest ago (each every BOATS_BARS_SECONDS, or 2 s a stock with more open). Returns the
         seconds to wait before the next."""
         p = self.boats
-        now = p.now()
+        now, mono = p.now(), time.monotonic()
         night = p.night(now)
         with self._lock:
             wanted = tuple(self._wanted)
         kill = night is not None and wanted and killswitch.killed(store, p.account, "fetch", now)
-        if night is None or not wanted or kill or time.monotonic() < p.refused_until:
-            if night is None:
-                self._boats_off("by day: Blue Ocean trades 20:00-04:00 ET, Sunday to Thursday nights")
-            elif not wanted or kill:
-                self._boats_off(f"paused: {kill['why']}" if kill else None)
-            else:
-                self._boats_off("refused by the plan", down=True)
+        if night is None or not wanted or kill or mono < p.refused_until:
+            note, down = (("by day: Blue Ocean trades 20:00-04:00 ET, Sunday to Thursday nights", False) if night is None else
+                          (f"paused: {kill['why']}" if kill else None, False) if not wanted or kill else
+                          ("refused by the plan", True))
+            self._boats_off(note, down)
             return BOATS_IDLE_SECONDS
-        if time.monotonic() - p.quotes_at >= BOATS_QUOTE_SECONDS:
-            p.quotes_at = time.monotonic()
+        if mono - p.quotes_at >= BOATS_QUOTE_SECONDS:
+            p.quotes_at = mono
             quotes = p.quotes(wanted)
+            wanted_set = set(wanted)
             with self._lock:
                 st = self._status[p.source]
                 st.update(connected=True, idle=False, error=None, symbols=sorted(wanted), note=None)
-                st["pairs"] = {t: v for t, v in st["pairs"].items() if t in wanted}  # only those open: no list growing
+                st["pairs"] = {t: v for t, v in st["pairs"].items() if t in wanted_set}  # only those open: no list growing
                 for t, q in quotes.items():
                     st["pairs"].setdefault(t, {"trades": 0}).update(q)
-        every = max(BOATS_BARS_SECONDS, 2.0 * len(wanted))
-        due = [t for t in wanted if time.monotonic() - p.bars_at.get(t, float("-inf")) >= every]
-        if due:
-            ticker = min(due, key=lambda t: p.bars_at.get(t, float("-inf")))  # one a step: the quotes keep their pace
-            p.bars_at[ticker] = time.monotonic()
+            mono = time.monotonic()
+        ticker = min(wanted, key=lambda t: p.bars_at.get(t, float("-inf")))  # one a step: the quotes keep their pace
+        if mono - p.bars_at.get(ticker, float("-inf")) >= max(BOATS_BARS_SECONDS, 2.0 * len(wanted)):
+            p.bars_at[ticker] = mono
             since = p.final_to.get(ticker, 0) - 2 * 60_000  # the last two again (_boats_store)
             self._boats_store(store, ticker, p.minutes(ticker, night, since), night, now)
         return 1.0
@@ -996,15 +995,20 @@ class Recorder:
         in the ledger from the night's open; the forming one as a built bar, which its final bar
         replaces (bars_replace_built)."""
         p = self.boats
-        now_ms = int(now.timestamp() * 1000)
-        over = [b for b in bars if b["t"] + 60_000 + BOATS_SETTLE_MS <= now_ms]
-        forming = [b for b in bars if b["t"] + 60_000 + BOATS_SETTLE_MS > now_ms]
+        cutoff = int(now.timestamp() * 1000) - 60_000 - BOATS_SETTLE_MS
         since = p.final_to.get(ticker, 0) - 2 * 60_000  # the last two again: a late print corrects one
-        new = [b for b in over if b["t"] >= since]
+        new, forming, last_over = [], [], None
+        for b in bars:
+            if b["t"] <= cutoff:
+                last_over = b["t"]
+                if b["t"] >= since:
+                    new.append(b)
+            else:
+                forming.append(b)
         if new:
             store.upsert_bars(p.source, ticker, "minute", 1, new)
-        if over:
-            p.final_to[ticker] = over[-1]["t"] + 60_000
+        if last_over is not None:
+            p.final_to[ticker] = last_over + 60_000
             store.add_coverage(p.source, ticker, "minute", int(night.open.timestamp() * 1000), p.final_to[ticker])
         if forming:
             store.upsert_built_bars(p.source, ticker, "minute", 1, forming, self._boats_derivation(store, ticker, night))
@@ -1014,17 +1018,16 @@ class Recorder:
 
     def _boats_derivation(self, store, ticker: str, night) -> int:
         """The record of a stock's forming minutes of one night (built bars point to it)."""
-        from . import provenance
-
         p = self.boats
         key = (p.source, ticker, night.day.toordinal(), "forming")
-        if key not in self._derivations:
-            span = (int(night.open.timestamp() * 1000), int(night.close.timestamp() * 1000))
-            self._derivations[key] = provenance.record(
-                store, "forming-minute", f"{p.source}:{ticker}",
-                {"method": f"{p.title}: the minute still forming, as its REST answer gives it; replaced by "
-                           "the minute's final bar once it is over", "poll_seconds": BOATS_BARS_SECONDS},
-                {"url": p.url(ticker)}, span)
+        if (did := self._derivations.get(key)) is not None:
+            return did
+        span = (int(night.open.timestamp() * 1000), int(night.close.timestamp() * 1000))
+        self._derivations[key] = provenance.record(
+            store, "forming-minute", f"{p.source}:{ticker}",
+            {"method": f"{p.title}: the minute still forming, as its REST answer gives it; replaced by "
+                       "the minute's final bar once it is over", "poll_seconds": BOATS_BARS_SECONDS},
+            {"url": p.url(ticker)}, span)
         return self._derivations[key]
 
     def _boats_off(self, note: str | None, down: bool = False) -> None:
@@ -1038,12 +1041,8 @@ class Recorder:
     def holds_locks(self) -> bool:
         """Whether every lock this recorder took still names it, and its place on the database is still its
         own (the claim `live`: taken over while this computer slept, it stops)."""
-        from .proc import owns
-
         held = getattr(self.locks, "hold", None)
-        if held is not None and not held.still():
-            return False
-        return all(owns(p) for p in self.locks)
+        return (held is None or held.still()) and all(proc.owns(p) for p in self.locks)
 
 
 # -- one recorder at a time, on the database and on the machine --------------------------------
@@ -1064,11 +1063,9 @@ def running(db_path: Path) -> bool:
     """Whether a recorder runs for this database (on whichever system: its claim), or any recorder on this
     machine (the lock files)."""
     from . import claims
-    from .proc import holder
 
-    if any(holder(p) for p in (lock_path(db_path), machine_lock())):
-        return True
-    return any(h.key == claims.LIVE for h in claims.held(db_path, claims.LIVE))
+    return any(proc.holder(p) for p in (lock_path(db_path), machine_lock())) or any(
+        h.key == claims.LIVE for h in claims.held(db_path, claims.LIVE))
 
 
 class Locks(list):
@@ -1084,17 +1081,16 @@ def take_locks(db_path: Path) -> list[Path] | None:
     one. A lock file names a process only its own system can look up, so two systems on one database each
     took the other's recorder for a dead one."""
     from . import claims
-    from .proc import acquire
 
-    held = claims.try_hold(db_path, claims.LIVE, lock_path(db_path), what="the live recorder")
-    if held is None:
+    if (held := claims.try_hold(db_path, claims.LIVE, lock_path(db_path), what="the live recorder")) is None:
         return None
     taken = Locks([held.lock] if held.lock is not None else [])
     taken.hold = held
-    if not acquire(machine_lock()):
+    mlock = machine_lock()
+    if not proc.acquire(mlock):
         release_locks(taken)
         return None
-    taken.append(machine_lock())
+    taken.append(mlock)
     return taken
 
 
@@ -1102,21 +1098,18 @@ def release_locks(locks: list[Path]) -> None:
     """Remove the locks this process holds (not one another recorder took since), and give its place on the
     database back."""
     from . import claims
-    from .proc import release
 
     held = getattr(locks, "hold", None)
     for path in locks:
         if held is None or path != held.lock:
-            release(path)
+            proc.release(path)
     claims.let_go(held)
 
 
 def recorders() -> list[int]:
     """Recorder processes on this machine, other than this process and its own launcher."""
-    from .proc import ancestors, processes
-
-    rows = processes()
-    mine = ancestors(os.getpid(), rows)
+    rows = proc.processes()
+    mine = proc.ancestors(os.getpid(), rows)
     return [pid for pid, _, cmd in rows if pid not in mine and RECORDER_COMMAND.search(cmd.strip().strip('"'))]
 
 
@@ -1126,14 +1119,15 @@ def reap_strays(log=CURRENT, others=None, terminate=None) -> int:
     2026-11-24: "all shutdowns need to be clean"): asked, TERM (lifecycle's killer: taskkill without /F
     on Windows, SIGTERM elsewhere), never forced: a recorder holds its trades' database, and
     TerminateProcess ended it before its flush."""
-    from . import lifecycle
+    strays = recorders() if others is None else list(others)
+    if not strays:
+        return 0
+    if terminate is None:
+        from . import lifecycle
 
-    def end(pid: int) -> bool:
-        return lifecycle.OsKiller().send(pid, lifecycle.Signal.TERM)
-
-    strays = recorders() if others is None else others
-    ended = sum(1 for pid in strays if (terminate or end)(pid))
-    if ended:
+        killer = lifecycle.OsKiller()
+        terminate = lambda pid: killer.send(pid, lifecycle.Signal.TERM)  # noqa: E731
+    if (ended := sum(1 for pid in strays if terminate(pid))):
         log(f"live: asked {ended} other recorder process{'es' if ended > 1 else ''} to end (one recorder per machine)")
     return ended
 
