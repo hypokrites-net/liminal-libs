@@ -41,6 +41,7 @@ back between a write and the one that rightly replaced it can make the replaceme
 cost is a finding and one more ask of the feed, never a change to what is stored."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -170,24 +171,36 @@ CacheFull = spool.CacheFull  # the cache at its cap (the policy's `Cache cap`): 
 # -- the copy audit ----------------------------------------------------------------------------------------------------
 _KEY = ("ticker", "timespan", "multiplier", "ts")
 _VALUES = ("open", "high", "low", "close", "volume", "vwap", "transactions")
+_BAR_COLS = ", ".join((*_KEY, *_VALUES))
 _TEMP = ("CREATE TEMP TABLE IF NOT EXISTS pull_rows (ticker TEXT NOT NULL, timespan TEXT NOT NULL, multiplier INTEGER "
          "NOT NULL, ts INTEGER NOT NULL, open REAL, high REAL, low REAL, close REAL, volume REAL, vwap REAL, "
          "transactions INTEGER, PRIMARY KEY (ticker, timespan, multiplier, ts)) WITHOUT ROWID")
 _ON = " AND ".join(f"{{o}}.{c}=t.{c}" for c in _KEY)
+_ON_B = _ON.format(o="b")
 _IS = " AND ".join(f"{{o}}.{c} IS t.{c}" for c in _VALUES)
 _IS_NOT = " OR ".join(f"b.{c} IS NOT t.{c}" for c in _VALUES)
 _T = ", ".join(f"t.{c}" for c in (*_KEY, *_VALUES))
 _B = ", ".join(f"b.{c}" for c in _VALUES)
 _STEP = {"second": 1_000, "minute": 60_000, "hour": 3_600_000, "day": 86_400_000}
 _FILL = "INSERT OR REPLACE INTO temp.pull_rows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+_BAR_SUMMARY = (f"SELECT COUNT(*), SUM(CASE WHEN b.ts IS NULL THEN 1 ELSE 0 END), "
+                f"SUM(CASE WHEN b.ts IS NOT NULL AND ({_IS_NOT}) THEN 1 ELSE 0 END) "
+                f"FROM temp.pull_rows t LEFT JOIN bars b ON {_ON_B}")
+_BAR_DIFFERS = f"FROM temp.pull_rows t JOIN bars b ON {_ON_B} WHERE ({_IS_NOT})"
+_BAR_KEPT = f"EXISTS (SELECT 1 FROM bar_revisions r WHERE {_ON.format(o='r')} AND r.derivation IS NULL AND {_IS.format(o='r')}{{when}})"
+_BAR_LATE_AT = " AND NOT (COALESCE(b.stored_at, 0) > ?)"
+_BAR_REVISED_AT = f" AND NOT (COALESCE(b.stored_at, 0) > ? AND {_BAR_KEPT.format(when=' AND r.replaced_at >= ?')})"
+_BAR_REVISED = f" AND NOT {_BAR_KEPT.format(when='')}"
+_BAR_ABSENT = f"FROM temp.pull_rows t WHERE NOT EXISTS (SELECT 1 FROM bars b WHERE {_ON_B})"
+_MOVED = f" AND EXISTS (SELECT 1 FROM archived_bars a WHERE {_ON.format(o='a')})"
+_NOT_MOVED = f" AND NOT EXISTS (SELECT 1 FROM archived_bars a WHERE {_ON.format(o='a')})"
 # A rows file loaded late: what is not stored is put in, what was stored before the file was written is replaced
 # (as its run would have), what was stored since stays. `{moved}`: nor is a bar brought back that was moved out.
-_LATE = ("INSERT INTO bars (" + ", ".join((*_KEY, *_VALUES)) + ", stored_at) SELECT " + _T + ", ? FROM temp.pull_rows t "
+_LATE = (f"INSERT INTO bars ({_BAR_COLS}, stored_at) SELECT {_T}, ? FROM temp.pull_rows t "
          "WHERE true{moved} ON CONFLICT (ticker, timespan, multiplier, ts) DO UPDATE SET "
          + ", ".join(f"{c}=excluded.{c}" for c in (*_VALUES, "stored_at"))
          + " WHERE (" + " OR ".join(f"bars.{c} IS NOT excluded.{c}" for c in _VALUES)
          + ") AND COALESCE(bars.stored_at, 0) <= excluded.stored_at")
-_NOT_MOVED = " AND NOT EXISTS (SELECT 1 FROM archived_bars a WHERE " + _ON.format(o="a") + ")"
 # A trades file (1.82.0: the live recorder's, storage/pulls.py TRADE_COLUMNS) is held against the feed's
 # ticks.trades the same way: every key and every value by `IS`, in a table of the same columns and types. A trade
 # the file has and the database has not is put in from it, unless the exchange withdrew it since (it is then in
@@ -199,11 +212,22 @@ _TTEMP = ("CREATE TEMP TABLE IF NOT EXISTS pull_trades (ticker TEXT NOT NULL, ts
           "NOT NULL, price REAL NOT NULL, size REAL NOT NULL, exchange INTEGER, conditions TEXT, trade_id TEXT, tape "
           "INTEGER, PRIMARY KEY (ticker, ts_ns, seq)) WITHOUT ROWID")
 _TON = " AND ".join(f"{{o}}.{c}=t.{c}" for c in _TKEY)
+_TON_B = _TON.format(o="b")
 _TIS_NOT = " OR ".join(f"b.{c} IS NOT t.{c}" for c in _TVALUES)
 _TT = ", ".join(f"t.{c}" for c in (*_TKEY, *_TVALUES))
 _TB = ", ".join(f"b.{c}" for c in _TVALUES)
 _TFILL = "INSERT OR REPLACE INTO temp.pull_trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-_TWITHDRAWN = " AND EXISTS (SELECT 1 FROM ticks.archived_trades a WHERE " + _TON.format(o="a") + ")"
+_TRADE_SUMMARY = (f"SELECT COUNT(*), SUM(CASE WHEN b.ts_ns IS NULL THEN 1 ELSE 0 END), "
+                  f"SUM(CASE WHEN b.ts_ns IS NOT NULL AND ({_TIS_NOT}) THEN 1 ELSE 0 END) "
+                  f"FROM temp.pull_trades t LEFT JOIN ticks.trades b ON {_TON_B}")
+_TRADE_DIFFERS = f"FROM temp.pull_trades t JOIN ticks.trades b ON {_TON_B} WHERE ({_TIS_NOT})"
+_TRADE_ABSENT = f"FROM temp.pull_trades t WHERE NOT EXISTS (SELECT 1 FROM ticks.trades b WHERE {_TON_B})"
+_TWITHDRAWN = f" AND EXISTS (SELECT 1 FROM ticks.archived_trades a WHERE {_TON.format(o='a')})"
+_TNOT_WITHDRAWN = f" AND NOT EXISTS (SELECT 1 FROM ticks.archived_trades a WHERE {_TON.format(o='a')})"
+_HAS_BAR_SQL = "SELECT 1 FROM bars WHERE ticker=? AND timespan=? AND multiplier=1 AND ts >= ? AND ts < ? LIMIT 1"
+_HAS_BAR_TRADED_SQL = ("SELECT 1 FROM bars WHERE ticker=? AND timespan=? AND multiplier=1 "
+                       "AND ts >= ? AND ts < ? AND volume > 0 LIMIT 1")
+_DAYS_CHUNK = 400
 FAILURES = 3  # so many pulls whose audit raised are said one by one in a pass; the rest are counted
 
 
@@ -224,10 +248,7 @@ _here = threading.Lock()
 
 
 def _hold(store, feed: str):
-    """This thread's hold on a feed's cache, for as long as it audits or recovers a pull of it: this process's
-    claim (claims.py: `cache:<feed>`), and the feed's place among this process's own threads. Returns what
-    `_let_go` takes back; None where there is nothing to claim on (a store without a file); False while another
-    process, or another thread of this one, holds it."""
+    """Hold `cache:<feed>` for this thread and process; None if unclaimable, False if held elsewhere."""
     from . import claims, collector
 
     path = collector._claimable(store)
@@ -238,27 +259,22 @@ def _hold(store, feed: str):
         if key in _held_here:
             return False
         _held_here.add(key)
+    claim = None
     try:
         _settle_owed(path)
         conn = getattr(store, "conn", None)
         if conn is not None and conn.in_transaction:
-            conn.commit()  # the claim is written over a connection of its own: nothing of the store's is left open under it
+            conn.commit()  # claims use their own connection: leave nothing open under it
         claim = claims.take(path, key[1], what="auditing its fetch cache")
-    except BaseException:
-        with _here:
-            _held_here.discard(key)
-        raise
-    if claim is None:
-        with _here:
-            _held_here.discard(key)
-        return False
-    return (key, claim)
+    finally:
+        if claim is None:
+            with _here:
+                _held_here.discard(key)
+    return (key, claim) if claim is not None else False
 
 
 def _let_go(store, held) -> None:
-    """A feed's cache given back (None or False: nothing was held). It never raises: what the audit found, or what
-    went wrong in it, is what its caller hears. A claim the database would not take back just now is owed, and
-    given back when a feed's cache is next asked for (`_settle_owed`)."""
+    """Release a feed's cache hold; never raises (a failed release is queued in `_owed`)."""
     if not held:
         return
     from . import claims
@@ -278,10 +294,7 @@ def _let_go(store, held) -> None:
 
 
 def _settle_owed(path) -> None:
-    """The claims a release could not give back, given back now: those on this database that no thread holds (one
-    a thread holds again is that thread's to give back). Each is taken once more, which is the same claim to the
-    process whose row it still is, and released: a release by itself has nothing to work with once the process
-    held nothing else and its claims were closed."""
+    """Release any previously failed cache claim releases on `path` not currently held by a thread."""
     from . import claims
 
     where = os.path.normcase(os.path.abspath(str(path)))
@@ -346,16 +359,20 @@ class PullAudit:
     def differing(self) -> int:
         return sum(f.differing for f in self.files)
 
+    @property
+    def repaired(self) -> int:
+        return sum(f.repaired for f in self.files)
+
     def words(self) -> str:
         """The audit in a line, for a log."""
-        who = f"{self.feed}:{self.ticker}" if self.ticker else self.feed
+        who = _who(self.feed, self.ticker)
         if self.result == "ok":
             return f"audit {who}: {self.rows:,} bars of {len(self.files)} cache files match what is stored"
         parts = [f"{self.rows:,} bars of {len(self.files)} cache files"]
         if self.missing:
-            parts.append(f"{self.missing:,} were not stored" + (f" ({sum(f.repaired for f in self.files):,} put in "
-                                                               "from the cache)" if self.result != "mismatch"
-                                                               or any(f.repaired for f in self.files) else ""))
+            repaired = self.repaired
+            parts.append(f"{self.missing:,} were not stored" + (
+                f" ({repaired:,} put in from the cache)" if self.result != "mismatch" or repaired else ""))
         if self.differing:
             parts.append(f"{self.differing:,} are stored with other values (kept as stored; asked of the feed again)")
         if any(f.result == "damaged" for f in self.files) or self.damaged_payloads:
@@ -363,8 +380,52 @@ class PullAudit:
         return f"audit {who}: " + ", ".join(parts)
 
 
-def _has(conn, table: str) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+def _who(feed: str, ticker: str | None) -> str:
+    return f"{feed}:{ticker}" if ticker else feed
+
+
+def _has(conn, table: str, schema: str = "") -> bool:
+    master = f"{schema}.sqlite_master" if schema else "sqlite_master"
+    return conn.execute(f"SELECT 1 FROM {master} WHERE type='table' AND name=?", (table,)).fetchone() is not None
+
+
+def _fill_temp(conn, ddl: str, table: str, fill_sql: str, rows: list) -> None:
+    conn.execute(ddl)
+    with conn:
+        conn.execute(f"DELETE FROM temp.{table}")
+        # (a key twice in one file: the later row is the one a write stored, and the one kept here)
+        conn.executemany(fill_sql, rows)
+
+
+def _apply_temp(conn, ddl: str, table: str, fill_sql: str, rows: list, sql: str, args: tuple = ()) -> None:
+    conn.execute(ddl)
+    with conn:
+        conn.execute(f"DELETE FROM temp.{table}")
+        conn.executemany(fill_sql, rows)
+        conn.execute(sql, args)
+        conn.execute(f"DELETE FROM temp.{table}")
+
+
+def _audit_missing(conn, out: FileAudit, absent: str, archive: tuple[str, str], moved_sql: str, not_moved_sql: str,
+                   cols: str, order_col: str, fmt, repair_sql: str, repair_args: tuple, repair: bool) -> None:
+    has_archive = _has(conn, *archive)
+    if has_archive:
+        out.moved = conn.execute(f"SELECT COUNT(*) {absent}{moved_sql}").fetchone()[0]
+    left = absent + (not_moved_sql if has_archive else "")
+    if out.missing > out.moved:
+        out.shown.extend(fmt(r) for r in conn.execute(f"SELECT {cols} {left} ORDER BY t.{order_col} LIMIT {SHOWN}"))
+        if repair:
+            with conn:
+                out.repaired = conn.execute(f"{repair_sql} {left}", repair_args).rowcount
+
+
+def _finish_audit(out: FileAudit) -> FileAudit:
+    out.missing -= out.moved
+    if out.differing or out.missing > out.repaired:
+        out.result = "mismatch"
+    elif out.repaired:
+        out.result = "repaired"
+    return out
 
 
 def compare(conn, rows: list, stored_at: int | None = None, repair: bool = True, now_ms: int | None = None,
@@ -373,67 +434,37 @@ def compare(conn, rows: list, stored_at: int | None = None, repair: bool = True,
     connection: what is missing, what differs, what a later write replaced. With `repair`, the missing are put in.
     `late`: the file was loaded after its run had ended, and left alone whatever was stored since it was written."""
     out = FileAudit(seq=0, rows=len(rows))
-    conn.execute(_TEMP)
-    with conn:
-        conn.execute("DELETE FROM temp.pull_rows")
-        # (a key twice in one file: the later row is the one a write stored, and the one kept here)
-        conn.executemany(_FILL, rows)
-    out.rows = conn.execute("SELECT COUNT(*) FROM temp.pull_rows").fetchone()[0]
-    # A bar stored with other values is a later write's when it was stored after this file was (stored_at) and the
-    # version the file holds is kept as the one replaced then (bar_revisions). One stored under this file's own
-    # moment with other values is nobody's later write: it differs.
-    revised = _has(conn, "bar_revisions")
-    kept = ("EXISTS (SELECT 1 FROM bar_revisions r WHERE " + _ON.format(o="r") + " AND r.derivation IS NULL AND "
-            + _IS.format(o="r") + "{when})")
-    args: tuple
-    if late and stored_at is not None:
-        # loaded late: a bar stored since the file was written was never this file's to replace (no version of the
-        # file's was ever stored there to be kept as replaced), and is the newer word
-        later, args = " AND NOT (COALESCE(b.stored_at, 0) > ?)", (int(stored_at),)
-    elif revised and stored_at is not None:
-        later = " AND NOT (COALESCE(b.stored_at, 0) > ? AND " + kept.format(when=" AND r.replaced_at >= ?") + ")"
-        args = (int(stored_at), int(stored_at))
-    elif revised:
-        later, args = " AND NOT " + kept.format(when=""), ()
-    else:
-        later, args = "", ()
-    differs = f"FROM temp.pull_rows t JOIN bars b ON {_ON.format(o='b')} WHERE ({_IS_NOT})"
-    out.differing = conn.execute(f"SELECT COUNT(*) {differs}{later}", args).fetchone()[0]
-    if later:
-        out.replaced = conn.execute(f"SELECT COUNT(*) {differs}", ()).fetchone()[0] - out.differing
-    if out.differing:
-        for r in conn.execute(f"SELECT {_T}, {_B}, b.stored_at {differs}{later} ORDER BY t.ts LIMIT {SHOWN}", args):
-            out.shown.append({"ticker": r[0], "timespan": r[1], "ts": r[3], "cached": list(r[4:11]),
-                              "stored": list(r[11:18]), "stored_at": r[18]})
-    absent = f"FROM temp.pull_rows t WHERE NOT EXISTS (SELECT 1 FROM bars b WHERE {_ON.format(o='b')})"
-    out.missing = conn.execute(f"SELECT COUNT(*) {absent}").fetchone()[0]
+    if not rows:
+        return out
+    _fill_temp(conn, _TEMP, "pull_rows", _FILL, rows)
+    count, missing, total_diff = conn.execute(_BAR_SUMMARY).fetchone()
+    out.rows, out.missing, total_diff = count, missing or 0, total_diff or 0
+    if total_diff:
+        if late and stored_at is not None:
+            later, args = _BAR_LATE_AT, (int(stored_at),)
+        elif _has(conn, "bar_revisions"):
+            later, args = (_BAR_REVISED_AT, (int(stored_at), int(stored_at))) if stored_at is not None else (_BAR_REVISED, ())
+        else:
+            later, args = "", ()
+        if later:
+            out.differing = conn.execute(f"SELECT COUNT(*) {_BAR_DIFFERS}{later}", args).fetchone()[0]
+            out.replaced = total_diff - out.differing
+        else:
+            out.differing = total_diff
+        if out.differing:
+            out.shown.extend(
+                {"ticker": r[0], "timespan": r[1], "ts": r[3], "cached": list(r[4:11]),
+                 "stored": list(r[11:18]), "stored_at": r[18]}
+                for r in conn.execute(f"SELECT {_T}, {_B}, b.stored_at {_BAR_DIFFERS}{later} ORDER BY t.ts LIMIT {SHOWN}", args))
     if out.missing:
-        moved = f" AND EXISTS (SELECT 1 FROM archived_bars a WHERE {_ON.format(o='a')})" if _has(conn, "archived_bars") else ""
-        if moved:
-            out.moved = conn.execute(f"SELECT COUNT(*) {absent}{moved}").fetchone()[0]
-        left = absent + (moved.replace(" AND EXISTS", " AND NOT EXISTS") if moved else "")
-        if out.missing > out.moved:
-            for r in conn.execute(f"SELECT {_T} {left} ORDER BY t.ts LIMIT {SHOWN}"):
-                out.shown.append({"ticker": r[0], "timespan": r[1], "ts": r[3], "cached": list(r[4:11]), "stored": None})
-            if repair:
-                at = int(time.time() * 1000) if now_ms is None else int(now_ms)
-                with conn:
-                    out.repaired = conn.execute(
-                        f"INSERT INTO bars ({', '.join((*_KEY, *_VALUES))}, stored_at) SELECT {_T}, ? {left}", (at,)).rowcount
+        at = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        _audit_missing(
+            conn, out, _BAR_ABSENT, ("archived_bars", ""), _MOVED, _NOT_MOVED, _T, "ts",
+            lambda r: {"ticker": r[0], "timespan": r[1], "ts": r[3], "cached": list(r[4:11]), "stored": None},
+            f"INSERT INTO bars ({_BAR_COLS}, stored_at) SELECT {_T}, ?", (at,), repair)
     with conn:
         conn.execute("DELETE FROM temp.pull_rows")
-    out.missing -= out.moved  # (a bar moved out as another instrument's is where it should be)
-    if out.differing or out.missing > out.repaired:
-        out.result = "mismatch"
-    elif out.repaired:
-        out.result = "repaired"
-    return out
-
-
-def _tick_archive(conn) -> bool:
-    """Whether the feed's tick file has its archive of withdrawn trades (made with the first withdrawal)."""
-    return conn.execute("SELECT 1 FROM ticks.sqlite_master WHERE type='table' AND name='archived_trades'"
-                        ).fetchone() is not None
+    return _finish_audit(out)
 
 
 def compare_trades(conn, rows: list, repair: bool = True, late: bool = False) -> FileAudit:
@@ -442,84 +473,44 @@ def compare_trades(conn, rows: list, repair: bool = True, late: bool = False) ->
     put in, never one the exchange withdrew since. `late`: the file was loaded after its run had ended, and a trade
     stored since with other values is the newer word (counted as replaced, not as a difference)."""
     out = FileAudit(seq=0, rows=len(rows))
-    conn.execute(_TTEMP)
-    with conn:
-        conn.execute("DELETE FROM temp.pull_trades")
-        conn.executemany(_TFILL, rows)
-    out.rows = conn.execute("SELECT COUNT(*) FROM temp.pull_trades").fetchone()[0]
-    differs = f"FROM temp.pull_trades t JOIN ticks.trades b ON {_TON.format(o='b')} WHERE ({_TIS_NOT})"
-    n = conn.execute(f"SELECT COUNT(*) {differs}").fetchone()[0]
-    if late:
-        out.replaced = n
-    else:
-        out.differing = n
-        for r in conn.execute(f"SELECT {_TT}, {_TB} {differs} ORDER BY t.ts_ns LIMIT {SHOWN}") if n else ():
-            out.shown.append({"ticker": r[0], "timespan": "trades", "ts": r[1] // 1_000_000, "ts_ns": r[1], "seq": r[2],
-                              "cached": list(r[3:9]), "stored": list(r[9:15])})
-    absent = f"FROM temp.pull_trades t WHERE NOT EXISTS (SELECT 1 FROM ticks.trades b WHERE {_TON.format(o='b')})"
-    out.missing = conn.execute(f"SELECT COUNT(*) {absent}").fetchone()[0]
+    if not rows:
+        return out
+    _fill_temp(conn, _TTEMP, "pull_trades", _TFILL, rows)
+    count, missing, n = conn.execute(_TRADE_SUMMARY).fetchone()
+    out.rows, out.missing, n = count, missing or 0, n or 0
+    if n:
+        if late:
+            out.replaced = n
+        else:
+            out.differing = n
+            out.shown.extend(
+                {"ticker": r[0], "timespan": "trades", "ts": r[1] // 1_000_000, "ts_ns": r[1], "seq": r[2],
+                 "cached": list(r[3:9]), "stored": list(r[9:15])}
+                for r in conn.execute(f"SELECT {_TT}, {_TB} {_TRADE_DIFFERS} ORDER BY t.ts_ns LIMIT {SHOWN}"))
     if out.missing:
-        withdrawn = _TWITHDRAWN if _tick_archive(conn) else ""
-        if withdrawn:
-            out.moved = conn.execute(f"SELECT COUNT(*) {absent}{withdrawn}").fetchone()[0]
-        left = absent + (withdrawn.replace(" AND EXISTS", " AND NOT EXISTS") if withdrawn else "")
-        if out.missing > out.moved:
-            for r in conn.execute(f"SELECT {_TT} {left} ORDER BY t.ts_ns LIMIT {SHOWN}"):
-                out.shown.append({"ticker": r[0], "timespan": "trades", "ts": r[1] // 1_000_000, "ts_ns": r[1],
-                                  "seq": r[2], "cached": list(r[3:9]), "stored": None})
-            if repair:
-                with conn:
-                    out.repaired = conn.execute(f"INSERT OR IGNORE INTO ticks.trades SELECT {_TT} {left}").rowcount
+        _audit_missing(
+            conn, out, _TRADE_ABSENT, ("archived_trades", "ticks"), _TWITHDRAWN, _TNOT_WITHDRAWN, _TT, "ts_ns",
+            lambda r: {"ticker": r[0], "timespan": "trades", "ts": r[1] // 1_000_000, "ts_ns": r[1], "seq": r[2],
+                       "cached": list(r[3:9]), "stored": None},
+            f"INSERT OR IGNORE INTO ticks.trades SELECT {_TT}", (), repair)
     with conn:
         conn.execute("DELETE FROM temp.pull_trades")
-    out.missing -= out.moved  # (a trade the exchange withdrew is where it should be: in the archive)
-    if out.differing or out.missing > out.repaired:
-        out.result = "mismatch"
-    elif out.repaired:
-        out.result = "repaired"
-    return out
+    return _finish_audit(out)
 
 
 def _trades_here(store) -> dict:
-    """1.109.0 (item 14): what a process that may not open tick files (bars-only mode: the integrator) asks of the
-    ledger, so that what only the live recorder can audit (its pulls' trades files) neither fills the window of pulls
-    it audits nor counts against the cap it must keep under: {"trades": False} there, {} where it may."""
+    """1.109.0 (item 14): {"trades": False} in bars-only mode so trade pulls are skipped by this process."""
     return {} if getattr(store, "ticks_allowed", True) else {"trades": False}
 
 
 def _ticks_here(store, feed: str) -> bool:
-    """Whether this process may open a feed's tick file (not in bars-only mode, where only the live recorder
-    does): a pull with trades files is audited, and its trades loaded late, only where it may."""
+    """Whether this process may open `feed`'s tick file (not in bars-only mode)."""
     fd = store._feed(feed)
     return fd is not None and bool(getattr(fd, "ticks_allowed", False))
 
 
-def _load_trades(store, feed: str, rows: list) -> bool:
-    """A trades file's trades loaded late: those not stored put in, never one the exchange withdrew since; what was
-    stored stays as it is (a trade has no moment of its own write to judge which is newer). False where this
-    process may not open the feed's tick file."""
-    fd = store._feed(feed, create=True)
-    if not getattr(fd, "ticks_allowed", False):
-        return False
-    fd.attach_ticks()
-    conn = fd.conn
-    conn.execute(_TTEMP)
-    withdrawn = _TWITHDRAWN.replace(" AND EXISTS", " AND NOT EXISTS") if _tick_archive(conn) else ""
-    with conn:
-        conn.execute("DELETE FROM temp.pull_trades")
-        conn.executemany(_TFILL, rows)
-        conn.execute(f"INSERT OR IGNORE INTO ticks.trades SELECT {_TT} FROM temp.pull_trades t WHERE true{withdrawn}")
-        conn.execute("DELETE FROM temp.pull_trades")
-    return True
-
-
 def _load(store, pull: dict, files: list[dict], folder) -> int:
-    """Rows files written and never loaded (their run ended, or failed, between the file and the database): loaded
-    now, and for a series' own pull recorded as held in the coverage ledger from their first bar to their last.
-    A file loaded so is the answer of the moment it was written: it puts in what is not stored and replaces what was
-    stored before it, as its run would have; what was stored since stays as it is (the live recorder's bar, a
-    later run's corrected one), and a bar moved out as another instrument's is not brought back. Returns the files
-    loaded."""
+    """Load rows files written but never loaded; record series coverage for bars pulls. Returns count loaded."""
     done = 0
     for f in files:
         if f["kind"] not in pulls.ROWS_KINDS or f["loaded_at"] or f["removed_at"]:
@@ -532,32 +523,29 @@ def _load(store, pull: dict, files: list[dict], folder) -> int:
             continue
         feed = f["feed"] or header.get("feed") or pull["feed"]
         if f["kind"] == "trades":  # (1.82.0: the live recorder's; left for a process that opens tick files)
-            if _load_trades(store, feed, rows):
-                store.pull_file_loaded(pull["id"], f["seq"], late=True)
-                store._wrote()
-                done += 1
-            continue
-        stored = int(f["stored_at"] or header.get("stored_at") or time.time() * 1000)
-        conn = store._feed(feed, create=True).conn
-        conn.execute(_TEMP)
-        with conn:
-            conn.execute("DELETE FROM temp.pull_rows")
-            conn.executemany(_FILL, rows)
-            conn.execute(_LATE.format(moved=_NOT_MOVED if _has(conn, "archived_bars") else ""), (stored,))
-            conn.execute("DELETE FROM temp.pull_rows")
+            fd = store._feed(feed, create=True)
+            if not getattr(fd, "ticks_allowed", False):
+                continue
+            fd.attach_ticks()
+            withdrawn = _TNOT_WITHDRAWN if _has(fd.conn, "archived_trades", "ticks") else ""
+            _apply_temp(fd.conn, _TTEMP, "pull_trades", _TFILL, rows,
+                        f"INSERT OR IGNORE INTO ticks.trades SELECT {_TT} FROM temp.pull_trades t WHERE true{withdrawn}")
+        else:
+            stored = int(f["stored_at"] or header.get("stored_at") or time.time() * 1000)
+            conn = store._feed(feed, create=True).conn
+            _apply_temp(conn, _TEMP, "pull_rows", _FILL, rows,
+                        _LATE.format(moved=_NOT_MOVED if _has(conn, "archived_bars") else ""), (stored,))
+            step = _STEP.get(pull.get("timespan") or "")
+            if pull["kind"] in ("bars", "download", "recheck") and pull.get("ticker") and step and f["lo_ms"] is not None:
+                store.add_coverage(feed, pull["ticker"], pull["timespan"], int(f["lo_ms"]), int(f["hi_ms"]) + step)
         store.pull_file_loaded(pull["id"], f["seq"], late=True)
         store._wrote()
-        step = _STEP.get(pull.get("timespan") or "")
-        if pull["kind"] in ("bars", "download", "recheck") and pull.get("ticker") and step and f["lo_ms"] is not None:
-            store.add_coverage(feed, pull["ticker"], pull["timespan"], int(f["lo_ms"]), int(f["hi_ms"]) + step)
         done += 1
     return done
 
 
 def _remove(store, pull: dict, files: list[dict], folder) -> int:
-    """A pull's files removed from disk (those still there), its folder with them. Only what is really gone is
-    said to be: a file that cannot be removed now (on Windows, one another program holds open) stays in the ledger
-    as a file on disk, and `tidy` tries again. Returns the files removed."""
+    """Remove a pull's remaining files and its folder when empty. Returns files removed."""
     there = [f for f in files if not f["removed_at"]]
     gone: list[int] = []
     for f in there:
@@ -571,7 +559,7 @@ def _remove(store, pull: dict, files: list[dict], folder) -> int:
     if gone:
         store.pull_files_removed(pull["id"], gone)
     if len(gone) == len(there):
-        shutil.rmtree(folder, ignore_errors=True)  # (with whatever else is in it: a write's unfinished file)
+        shutil.rmtree(folder, ignore_errors=True)
     return len(gone)
 
 
@@ -595,6 +583,38 @@ def audit_pull(store, pull, policy_: Policy | None = None, log: Log | None = Non
         _let_go(store, held)
 
 
+def _audit_rows_file(store, row: dict, f: dict, folder, with_: Policy, preloaded: dict, last_seq: dict,
+                     max_trade_seq: int) -> FileAudit:
+    """Audit one rows or trades file against its feed's database."""
+    seq = f["seq"]
+    cached = preloaded.pop(seq, None)
+    if isinstance(cached, BaseException):
+        return FileAudit(seq=seq, result="damaged", why=f"{type(cached).__name__}: {cached}"[:200])
+    try:
+        header, rows, digest = spool.read_rows(folder / f["name"]) if cached is None else cached
+    except (OSError, EOFError, ValueError) as e:
+        return FileAudit(seq=seq, result="damaged", why=f"{type(e).__name__}: {e}"[:200])
+    if digest != f["sha256"]:
+        return FileAudit(seq=seq, result="damaged", why="its text is not the one written (sha256)")
+    if not f["loaded_at"]:
+        return FileAudit(seq=seq, result="damaged", why="its rows were never loaded")
+    feed = f["feed"] or header.get("feed") or row["feed"]
+    is_trades = f["kind"] == "trades"
+    conn = store._ticks(feed) if is_trades else store._bars(feed)
+    if conn is None:
+        return FileAudit(seq=seq, rows=len(rows), result="mismatch", missing=len(rows),
+                         why="its feed has no tick file" if is_trades else "its feed has no file")
+    if is_trades:
+        held = [r for r in rows if last_seq.get((r[0], r[1], r[2])) == seq] if last_seq and seq != max_trade_seq else rows
+        got = compare_trades(conn, held, repair=with_.repair, late=bool(f["late"]))
+    else:
+        got = compare(conn, rows, stored_at=f["stored_at"], repair=with_.repair, late=bool(f["late"]))
+    got.seq = seq
+    if got.repaired:
+        store._wrote()
+    return got
+
+
 def _audit(store, row: dict, with_: Policy, log: Log | None) -> PullAudit | None:
     """audit_pull's work, the feed's cache held."""
     folder = store.pull_folder(row)
@@ -604,81 +624,55 @@ def _audit(store, row: dict, with_: Policy, log: Log | None) -> PullAudit | None
     files = store.pull_files(row["id"])
     trades = [f for f in files if f["kind"] == "trades" and not f["removed_at"]]
     if any(not _ticks_here(store, f["feed"] or row["feed"]) for f in trades):
-        return None  # (a process in bars-only mode: the live recorder's own to audit, which opens the tick files)
+        return None  # bars-only mode: left for the live recorder
     out.loaded_late = _load(store, row, files, folder)
     if out.loaded_late:
         files = store.pull_files(row["id"])
-    # A trade a later file of the same pull wrote again (the recorder's same trade in the next flush) is that
-    # file's to judge: each trades file is held only to the keys no later one of its pull holds.
-    later: dict[int, set] = {}
-    seen: set = set()
-    for f in sorted((f for f in files if f["kind"] == "trades" and not f["removed_at"]), key=lambda f: -f["seq"]):
-        later[f["seq"]] = seen
-        try:
-            seen = seen | {(r[0], r[1], r[2]) for r in spool.read_rows(folder / f["name"])[1]}
-        except (OSError, EOFError, ValueError, IndexError, TypeError):
-            pass  # (its own audit says it is damaged)
-    for f in files:
-        if f["removed_at"]:
-            continue
+        trades = [f for f in files if f["kind"] == "trades" and not f["removed_at"]]
+    # Each trades file is held only to keys no later file of the same pull holds (single pass, no double read).
+    last_seq: dict[tuple, int] = {}
+    preloaded: dict[int, object] = {}
+    max_trade_seq = -1
+    if len(trades) > 1:
+        for f in sorted(trades, key=lambda f: f["seq"]):
+            seq = max_trade_seq = f["seq"]
+            try:
+                loaded = spool.read_rows(folder / f["name"])
+            except (OSError, EOFError, ValueError) as e:
+                preloaded[seq] = e
+                continue
+            preloaded[seq] = loaded
+            try:
+                keys = {(r[0], r[1], r[2]) for r in loaded[1]}
+            except (IndexError, TypeError):
+                pass
+            else:
+                for k in keys:
+                    last_seq[k] = seq
+    active = [f for f in files if not f["removed_at"]]
+    for f in active:
         if f["kind"] == "payload":
             try:
                 sound = spool.payload_sha256(folder / f["name"]) == f["sha256"]
             except (OSError, EOFError, ValueError):
                 sound = False
-            if not sound:
-                out.damaged_payloads += 1
-                store.pull_file_audited(row["id"], f["seq"], "damaged")
-            else:
-                store.pull_file_audited(row["id"], f["seq"], "ok")
+            out.damaged_payloads += not sound
+            store.pull_file_audited(row["id"], f["seq"], "ok" if sound else "damaged")
             continue
-        one = FileAudit(seq=f["seq"])
-        try:
-            header, rows, digest = spool.read_rows(folder / f["name"])
-        except (OSError, EOFError, ValueError) as e:
-            header, rows, digest = {}, [], ""
-            one.result, one.why = "damaged", f"{type(e).__name__}: {e}"[:200]
-        if one.result != "damaged" and digest != f["sha256"]:
-            one.result, one.why = "damaged", "its text is not the one written (sha256)"
-        if one.result != "damaged" and not f["loaded_at"]:
-            one.result, one.why = "damaged", "its rows were never loaded"
-        if one.result != "damaged" and f["kind"] == "trades":
-            conn = store._ticks(f["feed"] or header.get("feed") or row["feed"])
-            if conn is None:
-                one.result, one.why, one.rows, one.missing = "mismatch", "its feed has no tick file", len(rows), len(rows)
-            else:
-                mine = later.get(f["seq"])
-                held = [r for r in rows if (r[0], r[1], r[2]) not in mine] if mine else rows
-                got = compare_trades(conn, held, repair=with_.repair, late=bool(f["late"]))
-                got.seq = f["seq"]
-                one = got
-                if one.repaired:
-                    store._wrote()
-        elif one.result != "damaged":
-            conn = store._bars(f["feed"] or header.get("feed") or row["feed"])
-            if conn is None:
-                one.result, one.why, one.rows, one.missing = "mismatch", "its feed has no file", len(rows), len(rows)
-            else:
-                got = compare(conn, rows, stored_at=f["stored_at"], repair=with_.repair, late=bool(f["late"]))
-                got.seq = f["seq"]
-                one = got
-                if one.repaired:
-                    store._wrote()
+        one = _audit_rows_file(store, row, f, folder, with_, preloaded, last_seq, max_trade_seq)
         out.files.append(one)
         store.pull_file_audited(row["id"], f["seq"], one.result, one.missing, one.differing)
-    bad = [f for f in out.files if f.result in ("mismatch", "damaged")]
-    out.result = "mismatch" if bad or out.damaged_payloads else "repaired" if any(f.repaired for f in out.files) else "ok"
+    bad = any(f.result in ("mismatch", "damaged") for f in out.files)
+    out.result = "mismatch" if bad or out.damaged_payloads else "repaired" if out.repaired else "ok"
     _find(store, row, out)
     store.pull_audited(row["id"], out.result, "" if out.result == "ok" else out.words()[:400])
     if out.result != "mismatch":
-        store.cache_verified(pulls=1, files=sum(1 for f in files if not f["removed_at"]), rows=out.rows,
-                             size=sum(int(f["bytes"] or 0) for f in files if not f["removed_at"]),
-                             repaired=sum(f.repaired for f in out.files))
+        store.cache_verified(pulls=1, files=len(active), rows=out.rows,
+                             size=sum(int(f["bytes"] or 0) for f in active), repaired=out.repaired)
         if with_.keep_days <= 0:
             out.removed = _remove(store, row, files, folder)
             _forget(store, row)
     if log is not None and (out.result != "ok" or out.loaded_late):
-        # 1.118.2 (the T41 verify's not-blocking 5): a mismatch is a warning where the log has levels (an emitter)
         warn = getattr(log, "warn", None) if out.result == "mismatch" else None
         (warn if callable(warn) else log)(
             out.words() + (f"; {out.loaded_late} cache files were loaded late" if out.loaded_late else ""))
@@ -686,32 +680,27 @@ def _audit(store, row: dict, with_: Policy, log: Log | None) -> PullAudit | None
 
 
 def _forget(store, row: dict) -> bool:
-    """A pull whose audit passed and of which no file is left, forgotten: the ledger holds what is on disk and what
-    is still to be judged, and the pull was counted when it passed. One that was cut off stays: the sweep says when
-    the span it asked is held (Sweep._cut_pulls), and it is forgotten then, or FORGET_DAYS after its audit."""
+    """Forget a complete pull once all its files are removed (cut pulls stay for Sweep._cut_pulls)."""
     if row["state"] != "complete" or any(not f["removed_at"] for f in store.pull_files(row["id"])):
         return False
     return bool(store.pull_drop(row["id"]))
 
 
 def _find(store, row: dict, out: PullAudit) -> None:
-    """A pull's audit kept as findings: one for what was missing (repaired or not), one for what differs, one for a
-    cache file that is not what was written."""
-    span = (row.get("start_ms"), row.get("end_ms"))
-    missing, differing = out.missing, out.differing
-    repaired = sum(f.repaired for f in out.files)
+    """Record a pull's missing, differing, or damaged-file findings."""
+    where = (row["feed"], row["ticker"], row["timespan"], row.get("start_ms"), row.get("end_ms"))
+    missing, differing, repaired = out.missing, out.differing, out.repaired
     shown = [s for f in out.files for s in f.shown]
     if missing:
-        store.finding_put("copy-missing", row["feed"], row["ticker"], row["timespan"], *span, pull=row["id"],
-                          count=missing, state="repaired" if repaired >= missing else "open",
+        store.finding_put("copy-missing", *where, pull=row["id"], count=missing,
+                          state="repaired" if repaired >= missing else "open",
                           detail={"repaired": repaired, "first": [s for s in shown if s["stored"] is None][:SHOWN]})
     if differing:
-        store.finding_put("copy-differs", row["feed"], row["ticker"], row["timespan"], *span, pull=row["id"],
-                          count=differing, detail={"first": [s for s in shown if s["stored"] is not None][:SHOWN]})
+        store.finding_put("copy-differs", *where, pull=row["id"], count=differing,
+                          detail={"first": [s for s in shown if s["stored"] is not None][:SHOWN]})
     damaged = [f for f in out.files if f.result == "damaged"]
     if damaged or out.damaged_payloads:
-        store.finding_put("cache-file", row["feed"], row["ticker"], row["timespan"], *span, pull=row["id"],
-                          count=len(damaged) + out.damaged_payloads,
+        store.finding_put("cache-file", *where, pull=row["id"], count=len(damaged) + out.damaged_payloads,
                           detail={"rows files": [{"seq": f.seq, "why": f.why} for f in damaged][:SHOWN],
                                   "payloads": out.damaged_payloads})
 
@@ -741,9 +730,8 @@ def audit_pulls(store, feed: str | None = None, ticker: str | None = None, polic
         except (sqlite3.Error, OSError, ValueError, TypeError) as e:
             failed += 1
             if log is not None and failed <= FAILURES:
-                who = f"{row['feed']}:{row['ticker']}" if row["ticker"] else row["feed"]
-                log(f"audit {who}: a pull's audit is left for later ({type(e).__name__}: {e})"[:300])
-            if _busy(e):
+                log(f"audit {_who(row['feed'], row['ticker'])}: a pull's audit is left for later ({type(e).__name__}: {e})"[:300])
+            if busy(e):
                 break  # not this pull's trouble: the next would wait as long, and fail the same
             continue
         if got is not None:
@@ -751,11 +739,6 @@ def audit_pulls(store, feed: str | None = None, ticker: str | None = None, polic
     if log is not None and failed > FAILURES:
         log(f"audit: {failed - FAILURES} more pulls' audits are left for later")
     return out
-
-
-def _busy(e: BaseException) -> bool:
-    """Whether an error is the database being busy (locked past its wait), not one pull's own trouble."""
-    return busy(e)
 
 
 def recover(store, feed: str | None = None, log: Log | None = None) -> int:
@@ -819,8 +802,7 @@ def _recover(store, row: dict, log: Log | None) -> int:
     since = f"; {loaded} cache files loaded since" if loaded else ""
     store.pull_cut(row["id"], "its run ended without closing it" + since)
     if log is not None:
-        who = f"{row['feed']}:{row['ticker']}" if row["ticker"] else row["feed"]
-        log(f"cache {who}: a pull left open by a run that is gone was closed" + (
+        log(f"cache {_who(row['feed'], row['ticker'])}: a pull left open by a run that is gone was closed" + (
             f", {loaded} of its cache files loaded without asking the feed again" if loaded else ""))
     return 1
 
@@ -843,10 +825,7 @@ def room(store, policy_: Policy | None = None, log: Log | None = None) -> None:
 
 
 def _over(store, with_: Policy) -> str:
-    """Why nothing more may be asked into the cache: its unverified bytes are at the cap. "" while there is room,
-    and when the ledger cannot be read just now (a read that fails never stops a fetch). 1.109.0: in a process that
-    may not open tick files, the bytes it could not clear (the live recorder's trades files, _trades_here) are not
-    counted: they never stop its fetching, and the recorder, under the whole cap, audits them itself."""
+    """Reason the cache is at its cap, or "" while under cap (or unreadable). Bars-only excludes trades (1.109.0)."""
     counted = getattr(store, "cache_bytes", None)
     if not callable(counted):
         return ""
@@ -858,6 +837,17 @@ def _over(store, with_: Policy) -> str:
         return ""
     return (f"the fetch cache holds {held / 2**30:.1f} GB not audited yet (its cap: {with_.cap_gb} GB): "
             "fetching waits for the auditors")
+
+
+def _audit_closed(store, one: pulls.Pull, feed: str, with_: Policy, log: Log | None, errors: tuple) -> PullAudit | None:
+    if not one.made or not with_.on_update:
+        return None
+    try:
+        return audit_pull(store, one.id, with_, log)
+    except errors as e:
+        if log is not None:
+            log(f"cache {feed}: a pull's audit is left for later ({type(e).__name__}: {e})")
+        return None
 
 
 @contextmanager
@@ -875,12 +865,8 @@ def pull(store, feed: str, kind: str, log: Log | None = None, **facts) -> Iterat
                 one.limit = lambda: _over(store, with_)
             yield one
     finally:
-        if one is not None and one.made and with_.on_update:
-            try:
-                audit_pull(store, one.id, with_, log)
-            except (sqlite3.Error, OSError) as e:
-                if log is not None:
-                    log(f"cache {feed}: a pull's audit is left for later ({type(e).__name__}: {e})")
+        if one is not None:
+            _audit_closed(store, one, feed, with_, log, (sqlite3.Error, OSError))
 
 
 def held_open(store, feed: str, kind: str, log: Log | None = None, **facts) -> pulls.Pull | None:
@@ -903,15 +889,7 @@ def end(store, one: pulls.Pull, state: str = "complete", note: str = "", log: Lo
     """A pull held open (held_open) ended, and audited as it closes when the policy says so, as `pull` does. An
     audit that cannot run then (a database busy) is left to the next pass."""
     pulls._close(one, state, note)
-    with_ = policy()
-    if not one.made or not with_.on_update:
-        return None
-    try:
-        return audit_pull(store, one.id, with_, log)
-    except (sqlite3.Error, OSError, ValueError, TypeError) as e:  # (as audit_pulls: the pull waits, nothing stops)
-        if log is not None:
-            log(f"cache {one.feed}: a pull's audit is left for later ({type(e).__name__}: {e})")
-        return None
+    return _audit_closed(store, one, one.feed, policy(), log, (sqlite3.Error, OSError, ValueError, TypeError))
 
 
 def tidy(store, policy_: Policy | None = None, now: datetime | None = None) -> dict:
@@ -946,8 +924,7 @@ LEDGER_ONLY = "the ledger says it is held"
 
 
 def _mismatches(audited) -> int:
-    """1.118.2 (the T41 verify's not-blocking 5): how many of the pulls audited did not match (a Sweep run's
-    `mismatch`, which the integrator's auditors sum)."""
+    """Count audited pulls whose result is 'mismatch' (1.118.2)."""
     return sum(1 for a in audited if getattr(a, "result", "") == "mismatch")
 
 
@@ -1001,11 +978,10 @@ class Sweep:
         """One run: what waits in the cache first, then the series in turn from where the last run stopped, for
         `budget_s` (the policy's minutes). `only`: these (feed, ticker) alone, out of turn (an audit asked for a
         symbol). Returns the run in numbers, kept for the page too (LAST_KEY)."""
-        import json
-
         store, began = self.store, self.clock()
         budget = self.policy.sweep_minutes * 60.0 if budget_s is None else float(budget_s)
-        out = {"at": datetime.fromtimestamp(self.now_ms / 1000, timezone.utc).isoformat(timespec="seconds"),
+        now_dt = datetime.fromtimestamp(self.now_ms / 1000, timezone.utc)
+        out = {"at": now_dt.isoformat(timespec="seconds"),
                "series": 0, "pulls": 0, "mismatch": 0, "days": 0, "holes": 0, "absent": 0, "closed": 0, "rules": 0,
                "skipped": 0,
                "complete": False, "only": sorted(f"{f}:{t}" for f, t in only) if only else None}
@@ -1041,7 +1017,7 @@ class Sweep:
                     store.kv_set(ROUND_KEY, str(self.round() + 1))  # however many runs it took
         out["series"] = done
         out["complete"] = done == len(rows)  # this run went over everything it was to
-        kept = tidy(store, self.policy, datetime.fromtimestamp(self.now_ms / 1000, timezone.utc))
+        kept = tidy(store, self.policy, now_dt)
         out.update(seconds=round(self.clock() - began, 1), round=self.round(), removed=kept["removed"],
                    forgotten=kept["forgotten"], watched=len(rows) if only is None else None)
         if only is None:
@@ -1055,10 +1031,7 @@ class Sweep:
             return 0
 
     def _ledger_only(self) -> int:
-        """The empty spans 1.64.0 kept as findings on the ledger's word alone, judged again by the rule every hole
-        is held to. One that something says should hold bars stays, now saying what; one nothing speaks for is
-        closed: nothing was missing there (the time before a ticker existed). Returns those closed. Once done there
-        are none left to judge: no finding is made on that word any more."""
+        """Re-judge 1.64.0 empty-span findings kept on the ledger's word alone; close those with no evidence."""
         store, closed = self.store, 0
         for f in store.findings(kind="empty-span", limit=5000):
             if f["state"] not in ("open", "asked") or (f.get("detail") or {}).get("evidence") != LEDGER_ONLY:
@@ -1119,18 +1092,23 @@ class Sweep:
         return visit
 
     def _cut_pulls(self, feed: str, ticker: str, visit: Visit) -> list[dict]:
-        """The series' pulls that were cut off: each a finding while the span it asked is not held (by bars, or by
-        the feed having nothing there). Returns those still so: evidence for a hole. A finding whose pull the
-        ledger has forgotten since (FORGET_DAYS after its audit) is judged by the span kept with the finding
-        itself, so it is closed when that span is held and does not stay open for good."""
+        """Reconcile cut-pull findings against coverage (closing held ones) and return those still uncovered."""
         store, still = self.store, []
         cut = store.pulls(feed=feed, ticker=ticker, state="cut", limit=500)
         known = {p["id"] for p in cut}
+        held_by_ts: dict[str, list[tuple[int, int]]] = {}
+
+        def is_whole(ts: str, start: int, end: int) -> bool:
+            if ts not in held_by_ts:
+                held_by_ts[ts] = _joined(store.coverage(ticker, ts, source=feed, include_none=True).get(feed, []))
+            return any(a <= start and b >= end for a, b in held_by_ts[ts])
+
+        by_pull: dict[str | None, list[dict]] = {}
         for f in store.findings(feed=feed, ticker=ticker, kind="cut-pull"):
+            by_pull.setdefault(f["pull"], []).append(f)
             if f["state"] == "closed" or f["pull"] in known or f["start_ms"] is None or f["end_ms"] is None or not f["timespan"]:
                 continue
-            held = _joined(store.coverage(ticker, f["timespan"], source=feed, include_none=True).get(feed, []))
-            if any(a <= f["start_ms"] and b >= f["end_ms"] for a, b in held):
+            if is_whole(f["timespan"], f["start_ms"], f["end_ms"]):
                 store.finding_set(f["id"], "closed")
                 visit.closed += 1
             else:
@@ -1138,17 +1116,12 @@ class Sweep:
         for p in cut:
             if p["start_ms"] is None or p["end_ms"] is None or not p["timespan"]:
                 continue
-            # what it holds and what it was asked and has nothing for, joined: the spans of each kind are kept apart
-            held = _joined(store.coverage(ticker, p["timespan"], source=feed, include_none=True).get(feed, []))
-            whole = any(a <= p["start_ms"] and b >= p["end_ms"] for a, b in held)
-            was = [f for f in store.findings(feed=feed, ticker=ticker, kind="cut-pull") if f["pull"] == p["id"]]
-            if whole:
+            was = by_pull.get(p["id"], ())
+            if is_whole(p["timespan"], p["start_ms"], p["end_ms"]):
                 for f in was:
                     if f["state"] != "closed":
                         store.finding_set(f["id"], "closed")
                         visit.closed += 1
-                # what it asked is held: there is nothing more to judge it by, and once its audit has passed and its
-                # files are gone it is forgotten (it was counted when it passed)
                 if p["audit"] in ("ok", "repaired") and not any(not f["removed_at"] for f in store.pull_files(p["id"])):
                     store.pull_drop(p["id"])
             else:
@@ -1160,30 +1133,49 @@ class Sweep:
 
     @staticmethod
     def _has_bar(conn, ticker: str, timespan: str, lo: int, hi: int, traded: bool = False) -> bool:
-        sql = "SELECT 1 FROM bars WHERE ticker=? AND timespan=? AND multiplier=1 AND ts >= ? AND ts < ?"
-        return conn.execute(sql + (" AND volume > 0" if traded else "") + " LIMIT 1",
+        return conn.execute(_HAS_BAR_TRADED_SQL if traded else _HAS_BAR_SQL,
                             (ticker, timespan, int(lo), int(hi))).fetchone() is not None
 
-    def _evidence(self, conn, row: dict, timespan: str, lo: int, hi: int, cut: list[dict]) -> str:
+    @staticmethod
+    def _missing_days(conn, ticker: str, timespan: str, days: list[int]) -> list[int]:
+        """Days in `days` without any bar in [d, d + DAY_MS), batched to avoid one SQLite call per day."""
+        if len(days) <= 1:
+            return [d for d in days if not Sweep._has_bar(conn, ticker, timespan, d, d + DAY_MS)]
+        out: list[int] = []
+        for i in range(0, len(days), _DAYS_CHUNK):
+            chunk = days[i:i + _DAYS_CHUNK]
+            sql = (f"WITH want(d) AS (VALUES {','.join(['(?)'] * len(chunk))}) SELECT d FROM want WHERE NOT EXISTS "
+                   f"(SELECT 1 FROM bars WHERE ticker=? AND timespan=? AND multiplier=1 AND ts >= d AND ts < d + {DAY_MS})")
+            out.extend(r[0] for r in conn.execute(sql, (*chunk, ticker, timespan)))
+        return out
+
+    def _evidence_ctx(self, row: dict, timespan: str, cut: list[dict]) -> tuple[list[dict], list[tuple[str, object]], bool]:
+        from .coverage import same_market
+
+        feed, asset = row["source"], row.get("asset") or "stock"
+        cut_ts = [p for p in cut if p["timespan"] == timespan]
+        peers = [(other, theirs) for other in self.feeds
+                 if other != feed and same_market(self.feeds, other, feed, asset)
+                 and (theirs := self.store._bars(other)) is not None]
+        held = self.store._feed(feed)
+        return cut_ts, peers, bool(held is not None and held.has_ticks())
+
+    def _evidence(self, conn, row: dict, timespan: str, lo: int, hi: int, cut: list[dict], *, _ctx=None) -> str:
         """Why bars should be in [lo, hi) of the series, in a few words; "" when nothing says so."""
-        feed, ticker, asset = row["source"], row["ticker"], row.get("asset") or "stock"
+        ticker = row["ticker"]
         if timespan == "day":
-            if any(self._has_bar(conn, ticker, finer, lo, hi) for finer in ("minute", "second")):
+            if self._has_bar(conn, ticker, "minute", lo, hi) or self._has_bar(conn, ticker, "second", lo, hi):
                 return "its own finer bars are there"
         elif self._has_bar(conn, ticker, "day", lo, hi, traded=True):
             return "its own daily bar shows it traded"
-        if any(p["timespan"] == timespan and p["start_ms"] < hi and p["end_ms"] > lo for p in cut):
+        cut_ts, peers, has_ticks = self._evidence_ctx(row, timespan, cut) if _ctx is None else _ctx
+        if any(p["start_ms"] < hi and p["end_ms"] > lo for p in cut_ts):
             return "a pull that was cut off"
-        from .coverage import same_market
-
-        for other in self.feeds:
-            if other != feed and same_market(self.feeds, other, feed, asset):
-                theirs = self.store._bars(other)
-                if theirs is not None and theirs.execute(
-                        "SELECT 1 FROM bars WHERE ticker=? AND ts >= ? AND ts < ? LIMIT 1", (ticker, lo, hi)).fetchone():
-                    return f"{other} holds bars there"
-        held = self.store._feed(feed)
-        if held is not None and held.has_ticks() and conn.execute(
+        for other, theirs in peers:
+            if theirs.execute("SELECT 1 FROM bars WHERE ticker=? AND ts >= ? AND ts < ? LIMIT 1",
+                              (ticker, lo, hi)).fetchone():
+                return f"{other} holds bars there"
+        if has_ticks and conn.execute(
                 "SELECT 1 FROM ticks.trades WHERE ticker=? AND ts_ns >= ? AND ts_ns < ? LIMIT 1",
                 (ticker, lo * 1_000_000, hi * 1_000_000)).fetchone():
             return "its own ticks are there"
@@ -1194,22 +1186,22 @@ class Sweep:
         """The missing days in runs of session days next to each other (`days`: every session day, in order)."""
         place = {d: i for i, d in enumerate(days)}
         out: list[list[int]] = []
+        prev = -2
         for d in missing:
-            if out and place[d] == place[out[-1][-1]] + 1:
+            pos = place[d]
+            if pos == prev + 1:
                 out[-1].append(d)
             else:
                 out.append([d])
+            prev = pos
         return out
 
     def _witnessed(self, conn, row: dict, timespan: str, days: list[int], cut: list[dict]) -> list[tuple[list[int], str]]:
-        """Of a run of session days next to each other that hold no bar, the runs of those days that each have a
-        witness of their own, with what witnesses them: [(days, why)]. A day is judged by that very day's evidence,
-        never by evidence somewhere else in the run (1.77.0: one bar of another feed anywhere in 5,612 missing days
-        had made all of them one finding). The run as a whole is asked first: with nothing anywhere in it, no day of
-        it can have a witness, and the days are not asked one by one."""
+        """Split a run of missing session days into sub-runs where each day has its own witness (1.77.0)."""
         if not days:
             return []
-        whole = self._evidence(conn, row, timespan, days[0], days[-1] + DAY_MS, cut)
+        ctx = self._evidence_ctx(row, timespan, cut)
+        whole = self._evidence(conn, row, timespan, days[0], days[-1] + DAY_MS, cut, _ctx=ctx)
         if not whole:
             return []
         if len(days) == 1:
@@ -1217,8 +1209,8 @@ class Sweep:
         out: list[tuple[list[int], str]] = []
         run: list[int] = []
         whys: list[str] = []
-        for d in [*days, None]:
-            why = self._evidence(conn, row, timespan, d, d + DAY_MS, cut) if d is not None else ""
+        for d in (*days, None):
+            why = self._evidence(conn, row, timespan, d, d + DAY_MS, cut, _ctx=ctx) if d is not None else ""
             if why:
                 run.append(d)
                 if why not in whys:
@@ -1229,9 +1221,7 @@ class Sweep:
         return out
 
     def _days(self, conn, row: dict, timespan: str, spans: list, data, exchange, cut: list[dict], visit: Visit) -> None:
-        """Every session day inside the spans the feed is said to hold, looked for in its bars; the holes and the
-        empty spans kept as findings, and the findings of before brought up to date. A missing day is a hole only if
-        that same day has a witness (`_witnessed`); a span is an empty span only if every day of it has one."""
+        """Check session days in covered spans for missing bars, update existing findings, and record witnessed holes."""
         store, feed, ticker = self.store, row["source"], row["ticker"]
         horizon = self.now_ms - SETTLE_MS
         runs: list[tuple[list[int], str]] = []  # (the days, kind)
@@ -1241,15 +1231,16 @@ class Sweep:
             if not days:
                 continue
             visit.days += len(days)
-            missing = [d for d in days if not self._has_bar(conn, ticker, timespan, d, d + DAY_MS)]
+            missing = self._missing_days(conn, ticker, timespan, days)
             if len(missing) == len(days):
                 runs.append((days, "empty-span"))
-            else:
+            elif missing:
                 runs.extend((run, "hole") for run in self._runs(missing, days))
         known: list[dict] = []
-        for f in [f for kind in HOLE_KINDS for f in store.findings(feed=feed, ticker=ticker, kind=kind)
-                  if f["timespan"] == timespan and f["state"] != "closed"]:
-            known.extend(self._judged_again(conn, row, timespan, f, data, exchange, cut, visit))
+        for kind in HOLE_KINDS:
+            for f in store.findings(feed=feed, ticker=ticker, kind=kind):
+                if f["timespan"] == timespan and f["state"] != "closed":
+                    known.extend(self._judged_again(conn, row, timespan, f, data, exchange, cut, visit))
         for f in known:  # asked again and still empty
             if f["state"] == "asked":
                 store.finding_set(f["id"], "absent")
@@ -1267,13 +1258,10 @@ class Sweep:
 
     def _judged_again(self, conn, row: dict, timespan: str, f: dict, data, exchange, cut: list[dict],
                       visit: Visit) -> list[dict]:
-        """A finding of before, judged by today's rule on the days of it still without a bar: filled since, it is
-        closed; still so, it stays; wider than the days that have a witness (a finding kept before 1.77.0, judged as
-        a whole run), it is closed and the runs that do have one are kept in its place, in its state. Returns what
-        stands for it now (each as the store keeps a finding)."""
+        """Re-judge an existing hole/empty-span finding day by day; close if filled or split to witnessed sub-runs."""
         store, feed, ticker = self.store, row["source"], row["ticker"]
         days = [int(d) for d in data.slots("day", f["start_ms"], f["end_ms"], exchange=exchange)]
-        empty = [d for d in days if not self._has_bar(conn, ticker, timespan, d, d + DAY_MS)]
+        empty = self._missing_days(conn, ticker, timespan, days)
         if not empty:
             store.finding_set(f["id"], "closed")
             visit.closed += 1
@@ -1297,9 +1285,7 @@ class Sweep:
         return out
 
     def _month(self, conn, row: dict, timespan: str, spans: list, data, exchange, visit: Visit) -> None:
-        """The month the round has come to, of this series, read whole and put to data.py's rules. The newest month
-        on the first round, one further back each round after. What a storage rule catches (STORAGE_RULES) is kept
-        as a finding; a month that comes back clean closes the one kept for it before."""
+        """Run data.py integrity rules on the round's target month and update integrity findings."""
         store, feed, ticker = self.store, row["source"], row["ticker"]
         newest = min(max(b for _, b in spans), self.now_ms - SETTLE_MS)
         oldest = min(a for a, _ in spans)
@@ -1318,8 +1304,6 @@ class Sweep:
                              columns=["ts", "open", "high", "low", "close", "volume", "vwap", "transactions"])
         found = data.integrity(frame, timespan=timespan, exchange=exchange)
         caught = {rule: count for rule, count in found.by_rule().items() if rule in STORAGE_RULES}
-        was = [f for f in store.findings(feed=feed, ticker=ticker, kind="integrity")
-               if f["timespan"] == timespan and f["start_ms"] == lo and f["end_ms"] == hi]
         if caught:
             state = data.assess(frame, lo, hi, timespan=timespan, exchange=exchange)
             store.finding_put("integrity", feed, ticker, timespan, lo, hi, count=sum(caught.values()), detail={
@@ -1327,21 +1311,21 @@ class Sweep:
                 "completeness": state.completeness, "rows": int(n)})
             visit.rules += sum(caught.values())
         else:
-            for f in was:
-                if f["state"] != "closed":
+            for f in store.findings(feed=feed, ticker=ticker, kind="integrity"):
+                if f["timespan"] == timespan and f["start_ms"] == lo and f["end_ms"] == hi and f["state"] != "closed":
                     store.finding_set(f["id"], "closed")
                     visit.closed += 1
 
 
 def _joined(spans) -> list[tuple[int, int]]:
     """Spans [start, end) joined where they touch or overlap, in order."""
-    out: list[list[int]] = []
+    out: list[tuple[int, int]] = []
     for a, b in sorted(spans):
         if out and a <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], b)
+            out[-1] = (out[-1][0], max(out[-1][1], b))
         else:
-            out.append([a, b])
-    return [(a, b) for a, b in out]
+            out.append((a, b))
+    return out
 
 
 def _data_for(feed: str, asset: str):
@@ -1393,8 +1377,6 @@ def overview(store, policy_: Policy | None = None, findings: int = 100) -> dict:
     """The auditors for their page: the policy, the cache by state and size (what is on disk and what is still to
     be judged), the pulls verified so far (counted, not kept), the last sweep, where the round stands, and the
     latest findings."""
-    import json
-
     with_ = policy_ or policy()
     try:
         last = json.loads(store.kv_get(LAST_KEY) or "null")
