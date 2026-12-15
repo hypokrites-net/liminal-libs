@@ -10,6 +10,7 @@ part-way loses nothing and the stored data always stays contiguous.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import MutableMapping
 from contextlib import contextmanager
@@ -90,18 +91,36 @@ def _ms_to_date(ms: int) -> date:
     return datetime.fromtimestamp(ms / 1000, ET).date()
 
 
+_STOPS = (BudgetExhausted, RateLimited, ManualOnly)  # 'stop everything' from a source (Paused is a BudgetExhausted)
+
+
+def _stop_run(e: Exception) -> StopRun:
+    """The StopRun a 'stop everything' condition becomes: only a rate limit strikes the feed."""
+    if isinstance(e, RateLimited):
+        return StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True)
+    if isinstance(e, BudgetExhausted) and not isinstance(e, Paused):
+        return StopRun(f"request cap reached ({e})")
+    return StopRun(str(e))
+
+
 def _guard(pages: Iterator[list[dict]]) -> Iterator[list[dict]]:
     """Turn 'stop everything' conditions into StopRun while iterating pages."""
     try:
         yield from pages
-    except Paused as e:
-        raise StopRun(str(e)) from e
-    except BudgetExhausted as e:
-        raise StopRun(f"request cap reached ({e})") from e
-    except RateLimited as e:
-        raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
-    except ManualOnly as e:  # 2.5: a manual feed's source asked to send: nothing was sent, and it is no failure
-        raise StopRun(str(e)) from e
+    except _STOPS as e:
+        raise _stop_run(e) from e
+
+
+def _within(page: list[dict], a: int, b: int) -> tuple[list[dict], int | None, int | None]:
+    """The bars of a page inside [a, b) and their oldest and newest times; a page wholly inside is not copied."""
+    page = page if isinstance(page, list) else list(page)
+    times = [int(x["t"]) for x in page]
+    if times and a <= (lo := min(times)) and (hi := max(times)) < b:
+        return page, lo, hi
+    inside = [t for t in times if a <= t < b]
+    if not inside:
+        return [], None, None
+    return [x for x, t in zip(page, times) if a <= t < b], min(inside), max(inside)
 
 
 CACHE_SETTLE_S = 60.0  # a run's start: what earlier runs left in the fetch cache is audited for this long at most
@@ -117,7 +136,7 @@ def _pull(store, feed: str, kind: str, log: Log | None = None, **facts):
         with auditing.pull(store, feed, kind, log=log, **facts) as one:
             yield one
     except spool.CacheFailed as e:
-        raise StopRun(str(e)) from e
+        raise _stop_run(e) from e
 
 
 # -- resolution --------------------------------------------------------------
@@ -326,16 +345,15 @@ def _fill(source: DataSource, store: Store, ticker: str, timespan: str, a: int, 
     with _pull(store, source.name, "bars", ticker=ticker, asset=asset, timespan=timespan, start_ms=a, end_ms=b):
         for page in _guard(source.bar_pages(fetch, lo, hi, span, mult, descending=True, asset=asset)):
             window = getattr(page, "window", None)
-            page = [x for x in page if a <= int(x["t"]) < b]
+            page, first, last = _within(page, a, b)
             if not page:
                 if window and not frontier and max(a, window[0]) < min(b, window[1]):
                     # asked, and the feed has nothing there: recorded now, so a capped run resumes past it
                     store.add_coverage(source.name, ticker, timespan, max(a, window[0]), min(b, window[1]), origin="none")
                 continue
             saved += _store_bars(store, source, ticker, timespan, page, invert)
-            times = [int(x["t"]) for x in page]
-            oldest = min(times) if oldest is None else min(oldest, min(times))
-            newest = max(times) if newest is None else max(newest, max(times))
+            oldest = first if oldest is None else min(oldest, first)
+            newest = last if newest is None else max(newest, last)
             store.add_coverage(source.name, ticker, timespan, oldest, top())
     _close_head(store, source.name, ticker, timespan, a, top(), oldest, frontier)
     return saved, newest
@@ -470,9 +488,8 @@ def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fe
             a = int(row.ts)
             b = a + (86_400_000 if timespan == "day" else 60_000)
             out["asked"] += 1
-            asked = _pull(store, source.name, "recheck", log, ticker=ticker, asset=asset, timespan=timespan,
-                          start_ms=a, end_ms=b)
-            with asked:  # the second answer is a pull of the fetch cache like the first (1.64.0)
+            with _pull(store, source.name, "recheck", log, ticker=ticker, asset=asset, timespan=timespan,
+                       start_ms=a, end_ms=b):  # the second answer is a pull of the fetch cache like the first (1.64.0)
                 try:
                     page = [x for p in _guard(source.bar_pages(fetch, datetime.fromtimestamp(a / 1000, ET),
                                                                datetime.fromtimestamp(b / 1000, ET), *frame_parts(timespan),
@@ -488,13 +505,11 @@ def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fe
                     _store_bars(store, source, ticker, timespan, [again], invert)  # a correction: the first is kept
             if corrected:
                 out["corrected"] += 1
-                log(f"{ticker} {timespan} {datetime.fromtimestamp(a / 1000, ET):%Y-%m-%d %H:%M}: {source.name} answered "
-                    f"high {row.high} low {row.low}, its {ev['finer']} bars {ev['finer_low']}-{ev['finer_high']}; asked "
-                    f"again: high {seen['h']} low {seen['l']}")
-            else:
-                log(f"{ticker} {timespan} {datetime.fromtimestamp(a / 1000, ET):%Y-%m-%d %H:%M}: {source.name} answered "
-                    f"high {row.high} low {row.low} twice, its {ev['finer']} bars {ev['finer_low']}-{ev['finer_high']}: "
-                    "bad data, kept off the filtered view")
+            said = (f"{ticker} {timespan} {datetime.fromtimestamp(a / 1000, ET):%Y-%m-%d %H:%M}: {source.name} answered "
+                    f"high {row.high} low {row.low}")
+            finer = f"its {ev['finer']} bars {ev['finer_low']}-{ev['finer_high']}"
+            log(f"{said}, {finer}; asked again: high {seen['h']} low {seen['l']}" if corrected
+                else f"{said} twice, {finer}: bad data, kept off the filtered view")
             _queue_audit_span(store, me, feeds, ticker, asset, timespan, a, b)
     if out["failed"]:
         log(f"{ticker}: {out['failed']} fetched bars outside the feed's own finer bars; asked again {out['asked']}, "
@@ -502,26 +517,26 @@ def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fe
     return out
 
 
+def _audited_elsewhere(me: FeedProfile, feeds: dict[str, FeedProfile], asset: str) -> bool:
+    """Whether another feed of the same market serves `asset` (a copy of the market to audit against)."""
+    from .coverage import same_market  # read when asked (a stand-in set on coverage is the one used)
+
+    return any(f.name != me.name and asset in f.assets and same_market(feeds, f.name, me.name, asset)
+               for f in feeds.values())
+
+
 def _queue_audit_span(store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], ticker: str, asset: str,
                       timespan: str, lo: int, hi: int) -> None:
     """Ask another feed of the same market watching the ticker to audit [lo, hi) (a spot of it)."""
-    from .coverage import same_market
-
-    if any(f.name != me.name and asset in f.assets and same_market(feeds, f.name, me.name, asset)
-           for f in feeds.values()):
+    if _audited_elsewhere(me, feeds, asset):
         store.queue_audit(ticker, timespan, lo, hi, me.name)
 
 
 def _queue_audit(store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], ticker: str, asset: str,
                  timespan: str, newest: int | None, exchange: str | None = None) -> None:
     """After new data: ask another feed watching the ticker to audit the newest session."""
-    if newest is None:
-        return
-    from .coverage import same_market
-
-    if not any(f.name != me.name and asset in f.assets and same_market(feeds, f.name, me.name, asset)
-               for f in feeds.values()):
-        return  # no copy of this market to audit against
+    if newest is None or not _audited_elsewhere(me, feeds, asset):
+        return  # nothing new, or no copy of this market to audit against
     t = datetime.fromtimestamp(newest / 1000, ET)
     sessions = [x for x in freshness.CALENDAR.sessions(asset, t.date() - timedelta(days=1), t.date() + timedelta(days=1),
                                                        exchange=exchange)
@@ -869,16 +884,8 @@ def sync_exchanges(source: DataSource, store: Store, log: Log = CURRENT) -> int:
 def _guard_call(fn: Callable, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
-    except Paused as e:
-        raise StopRun(str(e)) from e
-    except BudgetExhausted as e:
-        raise StopRun(f"request cap reached ({e})") from e
-    except RateLimited as e:
-        raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
-    except spool.CacheFailed as e:  # the fetch cache could not take the answer (1.64.0): this machine's fault
-        raise StopRun(str(e)) from e
-    except ManualOnly as e:  # 2.5: a manual feed's source asked to send: nothing was sent, and it is no failure
-        raise StopRun(str(e)) from e
+    except (*_STOPS, spool.CacheFailed) as e:  # a fetch cache that cannot take the answer (1.64.0): no strike
+        raise _stop_run(e) from e
 
 
 class Refusals:
@@ -894,8 +901,6 @@ class Refusals:
         self.rows: dict = store.kv_json(self.key, {})
 
     def _save(self) -> None:
-        import json
-
         self.store.kv_set(self.key, json.dumps(self.rows))
 
     def paused(self, ticker: str, now: datetime) -> bool:
@@ -1020,6 +1025,19 @@ def _archive_gap(source: DataSource, store: Store, me: FeedProfile, feeds: dict[
                for ts in dict.fromkeys((*source.resolutions("stock"), *(("day",) if gives_days(source, me) else ()))))
 
 
+def _count_failure(feed: str, e: SourceError, fails: int) -> int:
+    """A symbol's own error counted: the feed saying no, or FETCH_FAILURES in a row failing on its side (an outage),
+    stop the run with a strike. Returns the server failures in a row."""
+    from . import killswitch
+
+    if not isinstance(e, NotEntitled) and killswitch.is_refusal(e, e.status):
+        raise StopRun(f"refused by {feed} ({e})", strike=True) from e
+    fails = fails + 1 if e.status == 0 or e.status >= 500 else 0
+    if fails >= killswitch.FETCH_FAILURES:
+        raise StopRun(f"{fails} symbols in a row failed on {feed}'s side (last: {e})", strike=True) from e
+    return fails
+
+
 # Daily bars before the minute backfill: one request brings a stock's whole daily history on the
 # plan, while its minutes take tens, so every stock's dailies (from its listing, as far as the plan
 # reaches) are in long before the backfill gets to it. At most this many stocks a run.
@@ -1037,8 +1055,6 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
     held = store.daily_from()
     todo = sorted((w for w in watched if w["asset"] == "stock" and w["ticker"] not in held and not w.get("closed_at")),
                   key=lambda w: (order.get(w["ticker"], len(order)), w["ticker"]))
-    from . import killswitch
-
     today, done, stopped, server_fails = now.date(), 0, None, 0
     planner = Planner(store, feeds, now)  # the sweep's: the scores and the scheme read once for every stock
     for item in todo:
@@ -1067,24 +1083,18 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
             start = max(floor, listing.listed_from) if listing.listed_from else floor
             n = sync_bars(source, store, ticker, "day", start, now, me=me, feeds=feeds, fetch=item["source_ticker"],
                           asset="stock", invert=item["invert"], listed_from=listing.listed_from, log=log,
-                          exchange=item.get("exchange"),
-                          stop=retired_end(item))
+                          exchange=item.get("exchange"), stop=retired_end(item))
             fetch_icon(source, store, ticker, log)  # its details were just read: the logo with them
         except NotEntitled as e:
             log(f"{ticker} day: refused by your plan ({e.message})")
             continue
         except RateLimited as e:  # the server says slow down: the run stops and the feed is killed
-            raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
+            raise _stop_run(e) from e
         except NotHeld:  # 2.5: a manual feed's file not imported yet: no failure, nothing counted
             continue
         except SourceError as e:  # counted once, when the run's own pass asks for the symbol below
             log(f"{ticker} day: {e}; left to the run's own pass")
-            if not isinstance(e, NotEntitled) and killswitch.is_refusal(e, e.status):  # no to the feed, not one symbol
-                raise StopRun(f"refused by {source.name} ({e})", strike=True) from e
-            server_fails = server_fails + 1 if e.status == 0 or e.status >= 500 else 0
-            if server_fails >= killswitch.FETCH_FAILURES:  # an outage: the run stops, not 2,000 stocks of retries
-                raise StopRun(f"{server_fails} symbols in a row failed on {source.name}'s side (last: {e})",
-                              strike=True) from e
+            server_fails = _count_failure(source.name, e, server_fails)  # an outage: the run stops, not 2,000 retries
             continue
         finally:
             give_symbol(store, claim)
@@ -1118,16 +1128,31 @@ PAUSE_KEY = "fetch:pause"
 PAUSE_HOURS = 2  # a pause ends on its own: background fetching is never left off by mistake
 
 
-def pause_state(store: Store, now: datetime | None = None) -> dict | None:
-    """Background fetching paused by the user (the chart's button), if it is: {at, until}. The
-    hourly sync does not start, a running one stops before its next request; fetches for the
-    symbol open in the chart (`sync --tickers`) and the live recorder go on."""
-    p = store.kv_json(PAUSE_KEY, {})
+def _kv_until(store: Store, key: str, now: datetime | None) -> dict | None:
+    """A pause kept in kv `key` as {at, until, ...}, while it has not ended; None otherwise."""
+    p = store.kv_json(key, {})
     now = now or datetime.now(timezone.utc)
     try:
         return p if datetime.fromisoformat(p["until"]) > now else None
     except (KeyError, TypeError, ValueError):
         return None
+
+
+def _kv_pause(store: Store, key: str, now: datetime, until: str | None = None, **extra) -> dict | None:
+    """A pause from `now` to `until` written to kv `key` and returned; without `until`, the pause ended (None)."""
+    if until is None:
+        store.kv_set(key, "")
+        return None
+    p = {"at": now.isoformat(timespec="seconds"), "until": until, **extra}
+    store.kv_set(key, json.dumps(p))
+    return p
+
+
+def pause_state(store: Store, now: datetime | None = None) -> dict | None:
+    """Background fetching paused by the user (the chart's button), if it is: {at, until}. The
+    hourly sync does not start, a running one stops before its next request; fetches for the
+    symbol open in the chart (`sync --tickers`) and the live recorder go on."""
+    return _kv_until(store, PAUSE_KEY, now)
 
 
 HALT_UNTIL = "9999-12-31T00:00:00+00:00"  # a halt lasts until the user resumes
@@ -1137,20 +1162,13 @@ def set_pause(store: Store, paused: bool, now: datetime | None = None, minutes: 
               halt: bool = False) -> dict | None:
     """Pause background fetching (for `minutes`, at most PAUSE_HOURS: the open symbol's own
     fetches go on), halt every fetch until resumed (`halt`: the open symbol's too), or resume."""
-    import json
-
     now = now or datetime.now(timezone.utc)
     if not paused:
-        store.kv_set(PAUSE_KEY, "")
-        return None
+        return _kv_pause(store, PAUSE_KEY, now)
     if halt:
-        p = {"at": now.isoformat(timespec="seconds"), "until": HALT_UNTIL, "halt": True}
-        store.kv_set(PAUSE_KEY, json.dumps(p))
-        return p
+        return _kv_pause(store, PAUSE_KEY, now, HALT_UNTIL, halt=True)
     minutes = min(minutes or PAUSE_HOURS * 60, PAUSE_HOURS * 60)
-    p = {"at": now.isoformat(timespec="seconds"), "until": (now + timedelta(minutes=minutes)).isoformat(timespec="seconds")}
-    store.kv_set(PAUSE_KEY, json.dumps(p))
-    return p
+    return _kv_pause(store, PAUSE_KEY, now, (now + timedelta(minutes=minutes)).isoformat(timespec="seconds"))
 
 
 def _backfilling(item: dict, floor: date) -> bool:
@@ -1304,35 +1322,21 @@ UPDATES_GAP_DAYS = 7
 
 def updates_pause(store: Store, now: datetime | None = None) -> dict | None:
     """The updates pause, if one is on: {at, until}."""
-    p = store.kv_json(UPDATES_PAUSE_KEY, {})
-    now = now or datetime.now(timezone.utc)
-    try:
-        return p if datetime.fromisoformat(p["until"]) > now else None
-    except (KeyError, TypeError, ValueError):
-        return None
+    return _kv_until(store, UPDATES_PAUSE_KEY, now)
 
 
 def set_updates_pause(store: Store, days: float | None, now: datetime | None = None) -> dict | None:
     """Pause the unpicked symbols' updates for `days` (None or 0: resume them)."""
-    import json
-
     now = now or datetime.now(timezone.utc)
     if not days:
-        store.kv_set(UPDATES_PAUSE_KEY, "")
-        return None
-    p = {"at": now.isoformat(timespec="seconds"), "until": (now + timedelta(days=days)).isoformat(timespec="seconds")}
-    store.kv_set(UPDATES_PAUSE_KEY, json.dumps(p))
-    return p
+        return _kv_pause(store, UPDATES_PAUSE_KEY, now)
+    return _kv_pause(store, UPDATES_PAUSE_KEY, now, (now + timedelta(days=days)).isoformat(timespec="seconds"))
 
 
 def picked_symbols(store: Store, now: datetime | None = None) -> set[str]:
     """The symbols the user picked: opened in the chart lately (priority requests) or on one of
     the signed-in profile's watchlists (the rail's lists)."""
-    from .live import active_watchlists
-
-    lists = active_watchlists(store)
-    on_lists = {str(t).upper() for lst in lists if isinstance(lst, dict) for t in lst.get("tickers") or []}
-    return on_lists | set(priority_requests(store, now))
+    return set(watchlist_tickers(store)) | set(priority_requests(store, now))
 
 
 def _unserved_request(store: Store, source: str, now: datetime, served: dict | None = None,
@@ -1604,7 +1608,7 @@ class Collector:
                 try:
                     through = self._step(item, urgent, at)
                 except RateLimited as e:  # the server says slow down: the run stops and the feed is killed
-                    raise StopRun(f"rate limited ({e.message}); stopping until the next run", strike=True) from e
+                    raise _stop_run(e) from e
                 except NotHeld as e:  # 2.5: a manual feed's file not imported yet: the symbol waits, no failure
                     self.unheld.add(item["ticker"])
                     self.queue.end(item["ticker"], "waiting", error=str(e)[:300])
@@ -1703,7 +1707,7 @@ class Collector:
             if hasattr(self.store, "pulls_kept_before"):
                 auditing.tidy(self.store)
         except spool.CacheFailed as e:
-            raise StopRun(str(e)) from e
+            raise _stop_run(e) from e
         except (sqlite3.Error, OSError) as e:
             self.log(f"{self.source.name}: the fetch cache is settled later ({type(e).__name__}: {e})")
 
@@ -1770,9 +1774,9 @@ class Collector:
         (verify_fetched) and its derived frames built. `urgent`: opened in the chart (taken before
         anything else, its refresh interval not applied); `at`: this symbol's time (clock). Returns
         whether the symbol went through to the end (its bars fetched and checked: the feed works)."""
-        source, store, log, now, today = self.source, self.store, self.log, self.now, self.today
+        source, store, log, now = self.source, self.store, self.log, self.now
         only, archival, me, feeds, tier = self.only, self.archival, self.me, self.feeds, self.tier
-        refusals, queue, result = self.refusals, self.queue, self.result
+        refusals, result = self.refusals, self.result
         at = at or self.clock()
         ticker, asset = item["ticker"], item["asset"]
         planner = Planner(store, feeds, now)  # this step's: the scores and the scheme read once
@@ -2011,7 +2015,7 @@ class Collector:
                     for page in _guard(source.bar_pages(fetch, datetime.fromtimestamp(a / 1000, ET),
                                                         datetime.fromtimestamp(b / 1000, ET), *frame_parts(timespan),
                                                         asset=asset)):
-                        page = [x for x in page if a <= int(x["t"]) < b]
+                        page = _within(page, a, b)[0]
                         if page:
                             saved += _store_bars(store, source, ticker, timespan, page, invert)
             except NotEntitled:
@@ -2047,14 +2051,7 @@ class Collector:
         source, now = self.source, self.now
         self.log(f"{item['ticker']}: {e}; skipped this run" + self.refusals.note(item["ticker"], now, str(e)))
         self.queue.end(item["ticker"], "failed", error=str(e)[:300])
-        from . import killswitch
-
-        if not isinstance(e, NotEntitled) and killswitch.is_refusal(e, e.status):  # no to the feed, not one symbol
-            raise StopRun(f"refused by {source.name} ({e})", strike=True) from e
-        self.server_fails = self.server_fails + 1 if e.status == 0 or e.status >= 500 else 0
-        if self.server_fails >= killswitch.FETCH_FAILURES:
-            raise StopRun(f"{self.server_fails} symbols in a row failed on {source.name}'s side (last: {e})",
-                          strike=True) from e
+        self.server_fails = _count_failure(source.name, e, self.server_fails)
 
     def _after_symbols(self) -> None:
         """After the symbols: what the run left alone and why, other feeds' data spot-audited with
@@ -2136,6 +2133,12 @@ CALENDAR_REFRESH_DAYS = 7
 NEWS_REFRESH_MINUTES = 30  # a vendor's headlines (its publisher plugin, publications.py): this often
 
 
+def _proxy_closes(bars: list[dict], proxies: list[str]) -> dict:
+    """{proxy: close} of the market proxies in a whole-market file (a set looked up: the file has every US stock)."""
+    want = set(proxies)
+    return {b["T"]: b["c"] for b in bars if b.get("T") in want and b.get("c")}
+
+
 def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies: list[str], log: Log = CURRENT,
                        max_requests: int = 4) -> int:
     """Closes of the market proxy funds for the two newest trading days that have data (the
@@ -2151,20 +2154,20 @@ def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies:
             closes = store.snapshot_closes(source.name, day, missing)
             if closes:
                 store.save_proxy_closes(source.name, day, closes)
-    used, found, d = 0, 0, now.date()
-    while found < 2 and used < max_requests and (now.date() - d).days < 10:
+    used, found, today = 0, 0, now.date()
+    for back in range(10):
+        if found >= 2 or used >= max_requests:
+            break
+        d = today - timedelta(days=back)
         if not freshness.is_trading_day(d):
-            d -= timedelta(days=1)
             continue
         if d in have:
             found += 1
-            d -= timedelta(days=1)
             continue
         key = f"proxy-empty:{source.name}:{d}"
         tried = store.kv_get(key)
         if tried and (now - datetime.fromisoformat(tried)).total_seconds() < 3 * 3600:
-            d -= timedelta(days=1)  # not published at the last try: skip for now
-            continue
+            continue  # not published at the last try: skip for now
         try:
             bars = _guard_call(source.market_daily, d)
         except NotEntitled as e:
@@ -2172,7 +2175,6 @@ def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies:
             if "before end of day" in str(e).lower():  # free plan: the day is not out yet
                 store.kv_set(key, now.isoformat())
                 log(f"market moves: {d} not published yet")
-                d -= timedelta(days=1)
                 continue
             log(f"market moves: {d} not available ({e})")
             break
@@ -2184,7 +2186,7 @@ def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies:
         used += 1
         if bars:
             store.save_market_snapshot(source.name, d, bars)
-        closes = {b["T"]: b["c"] for b in bars if b.get("T") in proxies and b.get("c")}
+        closes = _proxy_closes(bars, proxies)
         if closes:
             store.save_proxy_closes(source.name, d, closes)
             found += 1
@@ -2192,7 +2194,6 @@ def fetch_market_moves(source: DataSource, store: Store, now: datetime, proxies:
         else:
             store.kv_set(key, now.isoformat())
             log(f"market moves: {d} not published yet")
-        d -= timedelta(days=1)
     return used
 
 
@@ -2267,7 +2268,7 @@ def market_days(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
                     store.mark_grouped_day(source.name, day, "empty")
                 continue
             store.save_market_snapshot(source.name, day, bars)  # the market moves read the same file
-            closes = {b["T"]: b["c"] for b in bars if b.get("T") in proxies and b.get("c")}
+            closes = _proxy_closes(bars, proxies)
             if closes:
                 store.save_proxy_closes(source.name, day, closes)
             keep = []
@@ -2426,19 +2427,22 @@ def _apply_listing(store: Store, source: str, kind: str, rows: list[dict], today
     log(f"directory: {len(rows)} {what}" + (f"; {', '.join(parts)}" if parts else "; no changes"))
     if ch["suspect"]:
         log(f"directory: too many {kind} listings missing at once; none retired (checked again next run)")
-    watched = {w["ticker"] for w in store.watchlist() if w["asset"] == ("stock" if kind == "stock" else "future")}
+    if kind != "stock":  # what follows is the watched stocks'
+        return
+    watch = store.watchlist()  # read once: the fields used below are not changed by the writes
+    watched = {w["ticker"] for w in watch if w["asset"] == "stock"}
     for t in ch["retired"]:
-        if kind == "stock" and t in watched:
+        if t in watched:
             store.set_retired(t, today)
             log(f"{t}: no longer listed; marked retired (its history is kept and still filled, no new data expected)")
     for t in ch["relisted"]:
-        if kind == "stock" and t in watched:
+        if t in watched:
             store.set_retired(t, None)
             log(f"{t}: listed again; retired mark cleared")
     for t in ch["reassigned"]:
-        if kind == "stock" and t in watched:
+        if t in watched:
             log(f"{t}: the symbol now names another instrument; its listing is re-checked on the next update")
-            for w in store.watchlist():
+            for w in watch:
                 if w["ticker"] == t:
                     store.set_listing(w["source"], t, w["listed_from"], w["figi"], None, w["name"], w["kind"],
                                       w["exchange"])  # checked_at cleared: check_listing asks again
@@ -2654,9 +2658,9 @@ def sync_market_daily(
     try:
         while day >= floor:
             if day.weekday() < 5 and day not in known:
-                asked = _pull(store, source.name, "grouped_day", log, asset="stock", timespan="day",
-                              start_ms=day_start_ms(day), end_ms=day_start_ms(day + timedelta(days=1)))
-                with asked:  # the day's file and its bars: one pull of the fetch cache (1.64.0)
+                # the day's file and its bars: one pull of the fetch cache (1.64.0)
+                with _pull(store, source.name, "grouped_day", log, asset="stock", timespan="day",
+                           start_ms=day_start_ms(day), end_ms=day_start_ms(day + timedelta(days=1))):
                     try:
                         bars = _guard_call(source.market_daily, day)
                     except NotEntitled as e:
