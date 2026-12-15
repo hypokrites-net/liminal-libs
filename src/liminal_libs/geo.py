@@ -66,13 +66,12 @@ import weakref
 import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 
 from . import layout, tarheads
-from .netpath import kind
 
 FOLDER = "geoip"  # the GeoIP files' folder, in the data folder (layout.data_dir())
 ASN_FOLDER = "asn"  # 1.75.0: the ASN file's folder, inside FOLDER (its own: an install keeps one file a folder)
@@ -103,6 +102,9 @@ CARRIERS = (ipaddress.ip_network("::ffff:0:0/96"), ipaddress.ip_network("::ffff:
             ipaddress.ip_network("::/96"))
 # IPv6 carrying an IPv4 address in its last 32 bits, looked up (or not, when local) as that address: IPv4-mapped,
 # IPv4-translated (RFC 2765), NAT64's, and the old IPv4-compatible form (RFC 4291; :: and ::1 are IPv6's own)
+_CARRIER_PREFIXES = frozenset(int(c.network_address) >> 32 for c in CARRIERS)
+_SHARED_MASK, _SHARED_NET = 0xFFC00000, 0x64400000  # 100.64.0.0/10 (RFC 6598, carriers' NAT)
+_MISSING = object()
 
 _OPEN: weakref.WeakSet = weakref.WeakSet()  # this process's GeoIPs with a file mapped (install_mmdb lets them go)
 _OPEN_LOCK = threading.Lock()
@@ -145,7 +147,8 @@ class Place:
     @property
     def label(self) -> str:
         """The place in words: "City, Country" as far as either is known; "" when neither is."""
-        return ", ".join(p for p in (self.city, self.country_name or self.country) if p)
+        country = self.country_name or self.country
+        return f"{self.city}, {country}" if self.city and country else (self.city or country or "")
 
     def as_dict(self) -> dict:
         return {"country": self.country, "country_name": self.country_name, "city": self.city, "lat": self.lat,
@@ -175,13 +178,12 @@ def _plain(path: str, windows: bool | None = None) -> str:
     this is Windows (this machine's word when not given)."""
     if not (sys.platform == "win32" if windows is None else windows):
         return path
-    for prefix in _EXTENDED:
-        if path[:len(prefix)] == prefix:
-            rest = path[len(prefix):]
-            if rest[:4].upper() == "UNC\\":
-                return "\\\\" + rest[4:]
-            if len(rest) >= 2 and rest[1] == ":" and rest[0].isalpha():
-                return rest
+    if path.startswith(_EXTENDED):
+        rest = path[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if len(rest) >= 2 and rest[1] == ":" and rest[0].isalpha():
+            return rest
     return path
 
 
@@ -233,11 +235,9 @@ def _maxminddb():
     """The maxminddb module, imported when first used; GeoError saying why when it cannot be."""
     try:
         import maxminddb
-    except ImportError as e:
-        if e.name == "maxminddb":
+    except Exception as e:  # missing or a broken install
+        if isinstance(e, ImportError) and e.name == "maxminddb":
             raise GeoError("maxminddb is not installed in this Python") from e
-        raise GeoError(f"maxminddb does not import: {e}") from e
-    except Exception as e:  # a broken install
         raise GeoError(f"maxminddb does not import: {e}") from e
     if not all(hasattr(maxminddb, name) for name in ("open_database", "MODE_MMAP_EXT", "MODE_MMAP")):
         raise GeoError("this maxminddb cannot map a file (3.2.0 can)")
@@ -373,20 +373,23 @@ class GeoIP:
         address. The last `cache` answers are kept, missing places too. A closed GeoIP answers None; one an install
         let go opens the folder's newest file first (every REOPEN_S while none opens)."""
         address = _public(ip)
-        if address is None:
-            return None
+        return None if address is None else self._lookup_public(address)
+
+    def _lookup_public(self, address) -> Place | None:
         with self._lock:
-            if address in self._cache:
-                self._cache.move_to_end(address)
+            cache = self._cache
+            place = cache.get(address, _MISSING)
+            if place is not _MISSING:
+                cache.move_to_end(address)
                 self.hits += 1
-                return self._cache[address]
+                return place
             if self._reader is None and not self._reopen():
                 return None
             self.misses += 1
             place = self._with_network(self._read(address), address)
-            self._cache[address] = place
-            if len(self._cache) > self._max:
-                self._cache.popitem(last=False)
+            cache[address] = place
+            if len(cache) > self._max:
+                cache.popitem(last=False)
             return place
 
     def _read(self, address) -> Place | None:
@@ -406,12 +409,13 @@ class GeoIP:
         if asn is None or place is None or place.asn is not None:
             return place
         try:
-            found = asn.lookup(address)
+            found = asn._lookup_public(address) if type(asn) is GeoIP else asn.lookup(address)
         except Exception:  # noqa: BLE001 - an ASN file that cannot answer: the place without its network
             return place
         if found is None or (found.asn is None and not found.org):
             return place
-        return replace(place, asn=found.asn, org=found.org or place.org)
+        return Place(place.country, place.country_name, place.city, place.lat, place.lon,
+                     found.asn, found.org or place.org)
 
     def _reopen(self) -> bool:
         """With the lock held, for a GeoIP an install let go: the folder's newest file that opens, opened in its
@@ -577,19 +581,22 @@ def _public(ip) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     if isinstance(ip, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
         address = ip
     else:
-        text = str(ip).strip()
-        if ":" in text:  # IPv6: its zone, of any length, is left out before it is parsed
-            text = text.partition("%")[0].strip()
+        text = (ip if type(ip) is str else str(ip)).strip()
         try:
-            address = ipaddress.ip_address(text)
+            if ":" in text:  # IPv6: its zone, of any length, is left out before it is parsed
+                address = ipaddress.IPv6Address(text.partition("%")[0].strip() if "%" in text else text)
+            else:
+                address = ipaddress.IPv4Address(text)
         except ValueError:
             return None
     if address.version == 6:
-        if address.scope_id is not None:
-            address = ipaddress.IPv6Address(int(address))
-        if int(address) > 1 and any(address in carrier for carrier in CARRIERS):
-            address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
-    if address.is_multicast or kind(str(address)) != "public":  # netpath.kind counts multicast as public
+        n = int(address)
+        if n > 1 and (n >> 32) in _CARRIER_PREFIXES:
+            address = ipaddress.IPv4Address(n & 0xFFFFFFFF)
+        elif address.scope_id is not None:
+            address = ipaddress.IPv6Address(n)
+    if (not address.is_global or address.is_multicast or address.is_private or address.is_loopback
+            or address.is_link_local or (address.version == 4 and (int(address) & _SHARED_MASK) == _SHARED_NET)):
         return None
     return address
 
@@ -601,24 +608,35 @@ def _place(record) -> Place | None:
     code) before it is kept. None when the record says nothing of any of these."""
     if not isinstance(record, dict):
         return None
-    country, location = _part(record, "country"), _part(record, "location")
-    iso = _text(country.get("iso_code"), CODE)
-    lat, lon = _degrees(location.get("latitude"), 90), _degrees(location.get("longitude"), 180)
-    if lat is None or lon is None:
-        lat = lon = None
+    country, city, location = record.get("country"), record.get("city"), record.get("location")
+    if isinstance(country, dict):
+        iso = _text(country.get("iso_code"), CODE)
+        iso, country_name = (iso.upper()[:CODE] if iso else None), _name(country)
+    else:
+        iso = country_name = None
+    city_name = _name(city) if isinstance(city, dict) else None
+    lat = _degrees(location.get("latitude"), 90) if isinstance(location, dict) else None
+    lon = _degrees(location.get("longitude"), 180) if lat is not None else None
+    if lon is None:
+        lat = None
     asn, org = _network(record)  # 1.75.0: under the names an ASN file may use
-    place = Place(iso.upper()[:CODE] if iso else None, _name(country), _name(_part(record, "city")), lat, lon, asn,
-                  org)
-    known = place.country or place.country_name or place.city or place.lat is not None or place.asn
-    return place if known else None
+    if not (iso or country_name or city_name or lat is not None or asn):
+        return None
+    return Place(iso, country_name, city_name, lat, lon, asn, org)
 
 
 def _network(record: dict) -> tuple[int | None, str | None]:
     """1.75.0: a record's network, (its AS number, its organisation), each None where it says none: at the record's
     top level, else under its traits (ASN_KEYS, ORG_KEYS)."""
-    for part in (record, _part(record, "traits")):
-        asn = next((n for n in (_as_number(part.get(k)) for k in ASN_KEYS) if n is not None), None)
-        org = next((t for t in (_text(part.get(k)) for k in ORG_KEYS) if t), None)
+    traits = record.get("traits")
+    for part in ((record, traits) if isinstance(traits, dict) else (record,)):
+        asn = org = None
+        for k in ASN_KEYS:
+            if (v := part.get(k)) is not None and (asn := _as_number(v)) is not None:
+                break
+        for k in ORG_KEYS:
+            if (v := part.get(k)) is not None and (org := _text(v)):
+                break
         if asn is not None or org:
             return asn, org
     return None, None
@@ -627,17 +645,13 @@ def _network(record: dict) -> tuple[int | None, str | None]:
 def _as_number(value) -> int | None:
     """An AS number from a record: a whole number, or a string of one ("AS20115", "20115"); None for anything else,
     and outside 32 bits."""
-    if isinstance(value, str):
-        digits = value.strip()[:16].upper().removeprefix("AS")
-        value = int(digits) if digits.isascii() and digits.isdigit() else None  # "²" is a digit int() refuses
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 0 < value < 1 << 32 else None
-
-
-def _part(record: dict, key: str) -> dict:
-    part = record.get(key)
-    return part if isinstance(part, dict) else {}
+    if type(value) is not int:
+        if isinstance(value, str):
+            digits = value.strip()[:16].upper().removeprefix("AS")
+            value = int(digits) if digits.isascii() and digits.isdigit() else None  # "²" is a digit int() refuses
+        elif isinstance(value, bool) or not isinstance(value, int):
+            return None
+    return value if value is not None and 0 < value < 1 << 32 else None
 
 
 def _text(value, most: int = TEXT) -> str | None:
@@ -657,12 +671,13 @@ def _name(part: dict) -> str | None:
 
 def _degrees(value, limit: float) -> float | None:
     """A latitude (limit 90) or a longitude (180) in degrees; None when it is no number or out of range."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        value = float(value)
-    except OverflowError:
-        return None
+    if type(value) is not float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        try:
+            value = float(value)
+        except OverflowError:
+            return None
     return value if -limit <= value <= limit else None  # NaN is neither
 
 
@@ -676,18 +691,28 @@ def _utc(epoch: int) -> str | None:
         return None
 
 
-def _copies(folder: Path) -> list[Path]:
-    """The .mmdb files in `folder`, the last written first."""
-    def written(path: Path) -> float:
-        try:
-            return path.stat().st_mtime
-        except OSError:
-            return 0.0
+def _scan_files(folder: Path, suffix: str, prefix: str = "") -> list[tuple[float, str, Path]]:
+    found: list[tuple[float, str, Path]] = []
     try:
-        found = [p for p in folder.glob("*.mmdb") if p.is_file()]
+        with os.scandir(folder) as entries:
+            for e in entries:
+                name = e.name.lower() if os.name == "nt" else e.name
+                if name.startswith(prefix) and name.endswith(suffix):
+                    try:
+                        if e.is_file():
+                            found.append((e.stat().st_mtime, e.name, Path(e.path)))
+                    except OSError:
+                        continue
     except OSError:
         return []
-    return sorted(found, key=lambda p: (written(p), p.name), reverse=True)
+    return found
+
+
+def _copies(folder: Path) -> list[Path]:
+    """The .mmdb files in `folder`, the last written first."""
+    found = _scan_files(folder, ".mmdb")
+    found.sort(reverse=True)
+    return [p for _, _, p in found]
 
 
 def install_mmdb(source, folder, name: str, limit: int = MAX_UNPACKED, timeout: float | None = INSTALL_S, *,
@@ -745,22 +770,16 @@ def install_mmdb(source, folder, name: str, limit: int = MAX_UNPACKED, timeout: 
     try:
         folder.mkdir(parents=True, exist_ok=True)
         _sweep(folder)
-        handle, temp = _temporary(folder, stem)
         digest = hashlib.sha256() if want else None
-        with os.fdopen(handle, "wb") as out:
-            _unpack(source, out, limit, deadline, timeout, packing=packing, digest=digest)
-            out.flush()
-            os.fsync(out.fileno())
+        temp = _write_temp(folder, stem, lambda out: _unpack(source, out, limit, deadline, timeout,
+                                                             packing=packing, digest=digest),
+                           sync=packing != "tar.gz")
         if digest is not None and digest.hexdigest() != want:
             raise GeoError("its bytes are not the ones its maker's SHA-256 names (the download was changed or cut)")
         if packing == "tar.gz":  # 1.113.0: the gunzipped tar's one .mmdb copied out to a temporary file of its own
             tarred, temp = temp, None
             try:
-                handle, temp = _temporary(folder, stem)
-                with os.fdopen(handle, "wb") as out:
-                    _untar(tarred, out, limit, deadline, timeout)
-                    out.flush()
-                    os.fsync(out.fileno())
+                temp = _write_temp(folder, stem, lambda out: _untar(tarred, out, limit, deadline, timeout))
             finally:
                 _remove(tarred)
         built = _check(temp)
@@ -780,6 +799,20 @@ def install_mmdb(source, folder, name: str, limit: int = MAX_UNPACKED, timeout: 
         if temp is not None and not placed:
             _remove(temp)
     return target
+
+
+def _write_temp(folder: Path, stem: str, write, *, sync: bool = True) -> Path:
+    handle, temp = _temporary(folder, stem)
+    try:
+        with os.fdopen(handle, "wb") as out:
+            write(out)
+            if sync:
+                out.flush()
+                os.fsync(out.fileno())
+    except BaseException:
+        _remove(temp)
+        raise
+    return temp
 
 
 def _temporary(folder: Path, stem: str) -> tuple[int, Path]:
@@ -808,12 +841,12 @@ def _whose(e: BaseException) -> str:
     except ImportError:  # not POSIX
         return ""
     path = Path(os.fsdecode(e.filename))
+    me = os.geteuid()
     for at in (path, path.parent):
         try:
             owner = at.stat().st_uid
         except OSError:
             continue
-        me = os.geteuid()
         if owner == me:  # this account's own: its mode refused it, not whose it is
             return ""
 
@@ -870,15 +903,17 @@ class _Download:
     def read(self, size: int) -> bytes:
         _on_time(self._deadline, self._timeout)
         got = self._raw.read(size)
-        if not isinstance(got, (bytes, bytearray, memoryview)):
-            raise GeoError(f"the download's stream gave {type(got).__name__}, not bytes")
-        got = bytes(got)
-        if len(got) > size:
-            raise GeoError(f"the download's stream gave {len(got):,} bytes when asked for {size:,}")
+        if type(got) is not bytes:
+            if not isinstance(got, (bytearray, memoryview)):
+                raise GeoError(f"the download's stream gave {type(got).__name__}, not bytes")
+            got = bytes(got)
+        n = len(got)
+        if n > size:
+            raise GeoError(f"the download's stream gave {n:,} bytes when asked for {size:,}")
         if self._digest is not None:
             self._digest.update(got)
-        self.taken += len(got)
-        self.idle += len(got)
+        self.taken += n
+        self.idle += n
         if self.taken > self._most:
             raise GeoError(f"the download runs past {self._most:,} bytes, more than a GeoIP file's")
         if self.idle > BARREN:
@@ -995,25 +1030,24 @@ class _TarMember(tarheads.Bounded):
     kind, whose map tarfile reads whole. `_untar` keeps no member it has passed (tarheads.next_member), so what a
     member's own extended header says goes with it."""
 
+    _ERRORS = {
+        tarheads.SPARSE: "it holds a sparse file (GNU tar's), which no GeoIP file is packed as",
+        tarheads.CHAIN: "it holds more than {in_row} extended tar headers in a row before a member: no maker's tar does",
+        tarheads.ONE: ("it holds an extended tar header of {n:,} bytes as tarfile reads it, more than the {header:,} "
+                       "read of one"),
+        tarheads.ROW: ("it holds extended tar headers of {n:,} bytes together in a row before a member, more than the "
+                       "{header:,} read of one: tarfile holds a row at once"),
+        tarheads.GLOBALS: ("it holds more than {global_:,} bytes of global tar headers, which tarfile copies onto every "
+                           "member: no GeoIP file is packed so"),
+        tarheads.ALL: "it holds more than {headers:,} bytes of extended tar headers in all",
+    }
+
     def bounds(self) -> tuple[int, int, int, int]:  # this module's, as they are when each header is read
         return TAR_HEADER, TAR_HEADERS, TAR_GLOBAL, TAR_IN_ROW
 
     def stop(self, what: str, n: int) -> Exception:
-        if what == tarheads.SPARSE:
-            return GeoError("it holds a sparse file (GNU tar's), which no GeoIP file is packed as")
-        if what == tarheads.CHAIN:
-            return GeoError(f"it holds more than {TAR_IN_ROW} extended tar headers in a row before a member: no "
-                            "maker's tar does")
-        if what == tarheads.ONE:
-            return GeoError(f"it holds an extended tar header of {n:,} bytes as tarfile reads it, more than the "
-                            f"{TAR_HEADER:,} read of one")
-        if what == tarheads.ROW:
-            return GeoError(f"it holds extended tar headers of {n:,} bytes together in a row before a member, more "
-                            f"than the {TAR_HEADER:,} read of one: tarfile holds a row at once")
-        if what == tarheads.GLOBALS:
-            return GeoError(f"it holds more than {TAR_GLOBAL:,} bytes of global tar headers, which tarfile copies "
-                            "onto every member: no GeoIP file is packed so")
-        return GeoError(f"it holds more than {TAR_HEADERS:,} bytes of extended tar headers in all")
+        msg = self._ERRORS.get(what, self._ERRORS[tarheads.ALL])
+        return GeoError(msg.format(n=n, header=TAR_HEADER, headers=TAR_HEADERS, global_=TAR_GLOBAL, in_row=TAR_IN_ROW))
 
 
 def _tar_name(name: str) -> str:
@@ -1024,9 +1058,9 @@ def _tar_name(name: str) -> str:
     shown = repr(text[:120])
     if not text or any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise GeoError(f"its tar holds a member with no name, or with a control character in it ({shown})")
-    if text.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", text):
+    if text.startswith(("/", "\\")) or (len(text) >= 2 and text[1] == ":" and text[0].isascii() and text[0].isalpha()):
         raise GeoError(f"its tar holds a whole path ({shown}), which leads out of its folder")
-    if ".." in re.split(r"[/\\]", text):
+    if ".." in text and ".." in text.replace("\\", "/").split("/"):
         raise GeoError(f"its tar holds {shown}, which leads out of its folder")
     return shown
 
@@ -1048,7 +1082,7 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
     except tarfile.TarError as e:
         raise GeoError(f"its tar does not read: {e}") from e
     with packed:
-        found, entries = None, 0
+        found, found_shown, entries = None, "", 0
         while True:
             _on_time(deadline, timeout, TAR_READING)
             try:  # tarfile keeps no member: what a member's header says goes with it (`found` keeps the .mmdb's)
@@ -1066,12 +1100,12 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
             if not member.isreg():
                 raise GeoError(f"its tar's {shown} is a link or a device, not a file")
             if found is not None:
-                raise GeoError(f"its tar holds more than one MaxMind DB file ({_tar_name(found.name)}, {shown}): "
+                raise GeoError(f"its tar holds more than one MaxMind DB file ({found_shown}, {shown}): "
                                "which one is meant is not said")
             if member.size > limit:  # as its header says it, before the rest of the tar or any of its bytes is read
                 raise GeoError(f"its tar says its {shown} holds {member.size:,} bytes, more than the {limit:,} a "
                                "GeoIP file may: refused before any is read")
-            found = member
+            found, found_shown = member, shown
         if found is None:
             raise GeoError("its tar holds no MaxMind DB file (.mmdb)")
         total = 0
@@ -1086,11 +1120,11 @@ def _untar(path: Path, out, limit: int, deadline: float = math.inf, timeout: flo
                 _written(total, limit)
                 out.write(piece)
         except tarfile.TarError as e:  # the tar is cut short in the member's bytes ("unexpected end of data")
-            raise GeoError(f"its tar's {_tar_name(found.name)} is cut short: {e}") from e
+            raise GeoError(f"its tar's {found_shown} is cut short: {e}") from e
     if total != found.size:
-        raise GeoError(f"its tar's {_tar_name(found.name)} is cut short: {total:,} of its {found.size:,} bytes")
+        raise GeoError(f"its tar's {found_shown} is cut short: {total:,} of its {found.size:,} bytes")
     if not total:
-        raise GeoError(f"its tar's {_tar_name(found.name)} is empty")
+        raise GeoError(f"its tar's {found_shown} is empty")
     return total
 
 
@@ -1139,26 +1173,18 @@ def _sync(folder: Path) -> None:
 def _prune(folder: Path, keep: Path) -> None:
     """The older copies removed: every other .mmdb in `folder`, and the temporary files of installs that died. A file
     another program still has open stays."""
+    keep_name = os.path.normcase(keep.name)
     for path in _copies(folder):
-        if os.path.normcase(path.name) != os.path.normcase(keep.name):
-            if _remove(path):
-                _remove(path.with_suffix(NOTES))  # 1.101.0: its notes with it
+        if os.path.normcase(path.name) != keep_name and _remove(path):
+            _remove(path.with_suffix(NOTES))  # 1.101.0: its notes with it
     _sweep(folder)
 
 
 def _sweep(folder: Path) -> None:
     """The temporary files of installs that died removed: those not written to for STALE_PART_S (an hour)."""
-    now = time.time()
-    try:
-        parts = [p for p in folder.glob(".*.part") if p.is_file()]
-    except OSError:
-        return
-    for path in parts:
-        try:
-            stale = now - path.stat().st_mtime > STALE_PART_S
-        except OSError:
-            continue
-        if stale:
+    cutoff = time.time() - STALE_PART_S
+    for mtime, _, path in _scan_files(folder, ".part", "."):
+        if mtime < cutoff:
             _remove(path)
 
 
