@@ -67,6 +67,11 @@ def chain_key(source: str, ticker: str, base: str) -> str:
     return KEY.format(source, ticker, base) + (f":c{CHAIN_VERSIONS[base]}" if base in CHAIN_VERSIONS else "")
 CHUNK_DAYS = {"second": 5, "minute": 60}
 SLACK_MS = 60_000  # writers' stored_at can commit out of order: look back a minute
+# A series nothing changed in keeps its mark; once the mark was older than the change log's reach (storage:
+# CHANGES_KEEP_MS, 7 days) every pass read all of the series' bars for their stored_at (changed_span's way without
+# the log), found nothing and left the mark where it was: every idle series read whole every hour (alpaca's 16 GB
+# twice a pass, 2026-12-19). A mark this old is moved up when nothing changed, so the log goes on answering.
+REMARK_MS = 86_400_000
 DAY_MS = 86_400_000  # the base bars read either side of a chunk: a bin's whole extent (a CME session is 23 h)
 UTC_DAYS = ("crypto", "fx")
 LABELS = {"second": "s", "minute": "m", "hour": "h", "day": "D", "week": "W", "month": "M", "year": "Y"}
@@ -312,6 +317,8 @@ class Builder:
                 changed = (min([dirty[0]] + ([changed[0]] if changed else [])),
                            max([dirty[1]] + ([changed[1]] if changed else [])))
             if changed is None:
+                if started - built_to > REMARK_MS:  # kept within the change log's reach (REMARK_MS)
+                    store.kv_set(key, str(started - SLACK_MS))
                 return 0
             lo, hi = edges if base == "day" else changed  # weeks, months, years: all again
         zone = day_zone(asset)

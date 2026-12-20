@@ -35,6 +35,7 @@ SPIKE_SIDE = 10
 SPIKE_MOVE = 0.01
 SCAN_KEY = "baddata:v1:{}:{}:{}"  # source, ticker, timespan -> bars stored after this (ms) are not judged yet
 SLACK_MS = 60_000
+REMARK_MS = 86_400_000  # a mark this old is moved up when nothing changed: kept within the change log's reach (derive.py)
 BASES = ("second", "minute", "day")  # what the feeds send and what is built from ticks: the frames above are built
 CHUNK_MS = {"second": 2 * 86_400_000, "minute": 30 * 86_400_000, "day": 400 * 365 * 86_400_000}
 MARGIN_MS = {"second": 5 * 86_400_000, "minute": 5 * 86_400_000, "day": 45 * 86_400_000}  # the neighbours' reach
@@ -305,6 +306,8 @@ class Scanner:
             else:
                 span = store.changed_span(source, ticker, timespan, done)
                 if span is None:
+                    if started - done > REMARK_MS:  # else every pass reads the idle series whole (derive.REMARK_MS)
+                        store.kv_set(key, str(started - SLACK_MS))
                     continue
                 lo, hi = span[0], span[1] + STEP_MS[timespan]
             # the bars just before the change are judged again: their right-hand neighbours came with it

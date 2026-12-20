@@ -389,8 +389,12 @@ def archive_month(conn: sqlite3.Connection, folder: Path, feed: str, month: str,
     checksum = ";".join(f"{t}={_checksum(*sums[t])}" for t in TABLES)
     size = part.stat().st_size
     with write_transaction(conn):  # nothing written in the month since the copy began: entered at once
-        changed = conn.execute("SELECT 1 FROM changes WHERE minute >= ? AND lo < ? AND hi >= ? LIMIT 1",
-                               (started // 60_000, hi, lo)).fetchone() is not None
+        # The calendar frames are not in the copy (series_spans) and derive.py writes them again every hour: a
+        # contract's year bar (stamped 1 January) written during the copy had every January's copy thrown away,
+        # hour after hour (massive 2026-01, 2026-12-19: some 36 minutes and 7 GB a try). As `due` and the stale
+        # triggers read the log: without them.
+        changed = conn.execute(f"SELECT 1 FROM changes WHERE minute >= ? AND lo < ? AND hi >= ? "
+                               f"AND timespan NOT IN {CALENDAR} LIMIT 1", (started // 60_000, hi, lo)).fetchone() is not None
         if not changed:
             os.replace(part, dest / name)
             conn.execute("INSERT OR REPLACE INTO history (month, lo_ms, hi_ms, file, bars, built, checksum, bytes, "
