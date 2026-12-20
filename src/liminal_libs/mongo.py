@@ -10,7 +10,11 @@ liminal mongo stop` ends it cleanly (the server's own shutdown).
 """
 from __future__ import annotations
 
+import atexit
+import gzip
 import os
+import re
+import shutil
 import subprocess
 import threading
 import time
@@ -26,6 +30,8 @@ CACHE_GB = 0.5
 DATABASE = "liminal"  # the app's database on the server: a kind of document is a collection in it
 START_WAIT_S = 20.0  # how long a start waits for the server to answer
 ALIVE_S = 3.0  # a ping's answer trusted this long (the chart app asks on every news read)
+POOL = 8  # T1021: at most this many connections in a process's client's pool (pymongo's default is 100)
+POOL_IDLE_MS = 60_000  # ... a pooled connection unused this long is closed
 _clients: dict[int, object] = {}
 _lock = threading.Lock()
 _alive: list = [0.0, False]  # when the server was last asked (monotonic s), and whether it answered
@@ -72,15 +78,33 @@ def version() -> str | None:
 
 
 def client(timeout_ms: int = 2000):
-    """A client for this process (pymongo pools its connections), on 127.0.0.1 only."""
+    """The one client of this process (pymongo pools its connections: at most POOL, an idle one closed after
+    POOL_IDLE_MS), on 127.0.0.1 only. Closed by close_clients: detach, the keeper's end, the process's end."""
     from pymongo import MongoClient
 
     with _lock:
         c = _clients.get(port())
         if c is None:
             c = _clients[port()] = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms,
-                                               directConnection=True, appname="liminal")
+                                               directConnection=True, appname="liminal", maxPoolSize=POOL, minPoolSize=0,
+                                               maxIdleTimeMS=POOL_IDLE_MS)
         return c
+
+
+def close_clients() -> None:
+    """This process's clients closed (their pools and monitors with them): the plugin lifecycle rule, nothing kept open
+    when unused. The next client() makes a new one."""
+    with _lock:
+        held = list(_clients.values())
+        _clients.clear()
+    for c in held:
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001 - closing is best effort; the rest are still closed
+            pass
+
+
+atexit.register(close_clients)
 
 
 def database():
@@ -88,20 +112,20 @@ def database():
 
 
 def running(timeout_ms: int = 500) -> bool:
-    """Whether a server answers here (a ping)."""
+    """Whether a server answers here (a ping), asked on this process's one client within `timeout_ms`. T1021: a
+    MongoClient made and closed for each ping was three new connections to mongod every time (the keeper pings every
+    KEEP_SECONDS): 16,492 of the 18,342 connections in the last 200,000 lines of mongod's log of 2026-12-20."""
     try:
-        from pymongo import MongoClient
+        import pymongo
         from pymongo.errors import PyMongoError
     except ImportError:
         return False
-    c = MongoClient(HOST, port(), serverSelectionTimeoutMS=timeout_ms, connectTimeoutMS=timeout_ms, directConnection=True)
     try:
-        c.admin.command("ping")
+        with pymongo.timeout(timeout_ms / 1000):  # bounds server selection and the answer alike
+            client().admin.command("ping")
         return True
     except PyMongoError:
         return False
-    finally:
-        c.close()
 
 
 def alive(max_age_s: float = ALIVE_S) -> bool:
@@ -117,8 +141,8 @@ def alive(max_age_s: float = ALIVE_S) -> bool:
 def args(data_dir: Path) -> list[str]:
     """mongod's command line: this machine only, the cache capped, the data and the log in the data folder."""
     return [str(binary()), "--dbpath", str(data_dir / MONGO), "--bind_ip", HOST, "--port", str(port()),
-            "--wiredTigerCacheSizeGB", str(CACHE_GB), "--logpath", str(data_dir / "logs" / "mongod.log"), "--logappend",
-            "--timeStampFormat", "iso8601-local", "--setParameter", "diagnosticDataCollectionEnabled=false"]
+            "--wiredTigerCacheSizeGB", str(CACHE_GB), "--logpath", str(log_path(data_dir)), "--logappend",
+            "--logRotate", "rename", "--timeStampFormat", "iso8601-local", "--setParameter", "diagnosticDataCollectionEnabled=false"]
 
 
 def _spawn(argv: list[str]) -> int:
@@ -151,6 +175,10 @@ def start(data_dir: Path, wait_s: float = START_WAIT_S) -> int | None:
             return None
         (data_dir / MONGO).mkdir(parents=True, exist_ok=True)
         (data_dir / "logs").mkdir(parents=True, exist_ok=True)
+        try:
+            rotate_at_start(data_dir)  # no server holds its log now: the last run's moved aside, compressed
+        except OSError as e:  # a rotation never keeps the server from starting
+            CURRENT(f"mongo: its log was not rotated before the start: {type(e).__name__}: {e}")
         pid = _spawn(args(data_dir))
         return pid if _answers(wait_s) else _fail(data_dir)
     finally:
@@ -178,7 +206,88 @@ def _answers(wait_s: float) -> bool:
 
 
 def _fail(data_dir: Path):
-    raise RuntimeError(f"MongoDB did not answer on {HOST}:{port()} after starting: see {data_dir / 'logs' / 'mongod.log'}")
+    raise RuntimeError(f"MongoDB did not answer on {HOST}:{port()} after starting: see {log_path(data_dir)}")
+
+
+# -- its log, rotated (T1021) ----------------------------------------------------------------------------------------
+# mongod's log grew to 575 MB with --logappend and no rotation. It is rotated on each start (before mongod opens it:
+# nothing holds it, so it is renamed here) and, while the server runs, once it passes ROTATE_BYTES (the keeper looks
+# every ROTATE_CHECK_S) by mongod's own logRotate command with --logRotate rename: mongod renames the file it holds
+# and opens a new one. Not `reopen`: that needs the open file renamed from outside first, which Windows refuses for a
+# file another process holds without FILE_SHARE_DELETE, and a rename that fails would leave mongod writing on. Each
+# rotated log is compressed to mongod-rotated-<UTC stamp>.log.gz; the newest ROTATE_KEEP of those are kept, older ones
+# deleted. Only files of that name are ever deleted: the rotations' own, never another tool's.
+LOG = "mongod.log"
+ROTATE_BYTES = 50 * 2**20
+ROTATE_CHECK_S = 60.0
+ROTATE_KEEP = 3
+ROTATED = "mongod-rotated-"  # + <UTC stamp>[.n] + .log.gz: the compressed logs the rotation made
+_RENAMED = re.compile(r"^mongod\.log\.(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(?:\.\d+)?)$")  # mongod's rename (and ours)
+
+
+def log_path(data_dir: Path) -> Path:
+    return Path(data_dir) / "logs" / LOG
+
+
+def rotate_at_start(data_dir: Path, clock=time.time) -> list[Path]:
+    """Before mongod starts (no process holds its log): mongod.log renamed as mongod's own rotation names it, then
+    compressed and the old ones pruned (finish_rotation). An empty or missing log is left. Returns the kept ones."""
+    live = log_path(data_dir)
+    if live.is_file() and live.stat().st_size > 0:
+        stamp = time.strftime("%Y-%m-%dT%H-%M-%S", time.gmtime(clock()))
+        aside, n = live.with_name(f"{LOG}.{stamp}"), 0
+        while aside.exists() or _gz_of(aside).exists():
+            n += 1
+            aside = live.with_name(f"{LOG}.{stamp}.{n}")
+        os.replace(live, aside)
+    return finish_rotation(live.parent)
+
+
+def rotate_if_big(data_dir: Path, limit: int = ROTATE_BYTES, ask=None) -> bool:
+    """While the server runs: its log rotated by mongod (logRotate, rename) once it passes `limit` bytes, then the
+    renamed file compressed and the old ones pruned. Whether it was rotated. `ask` (sends logRotate) is a test's."""
+    try:
+        size = log_path(data_dir).stat().st_size
+    except OSError:
+        return False
+    if size < limit:
+        return False
+    (ask or _ask_log_rotate)()
+    finish_rotation(log_path(data_dir).parent)
+    return True
+
+
+def _ask_log_rotate() -> None:
+    import pymongo
+
+    with pymongo.timeout(10):
+        client().admin.command("logRotate")
+
+
+def _gz_of(renamed: Path) -> Path:
+    return renamed.with_name(f"{ROTATED}{_RENAMED.match(renamed.name).group(1)}.log.gz")
+
+
+def finish_rotation(logs_dir: Path, keep: int = ROTATE_KEEP) -> list[Path]:
+    """Every renamed log in `logs_dir` (mongod.log.<stamp>, uncompressed) compressed to mongod-rotated-<stamp>.log.gz
+    (written aside, then put in place, then the plain one deleted), and all but the newest `keep` of those deleted.
+    Returns the kept ones, oldest first."""
+    logs_dir = Path(logs_dir)
+    if not logs_dir.is_dir():
+        return []
+    for f in sorted(logs_dir.iterdir()):
+        if not (f.is_file() and _RENAMED.match(f.name)):
+            continue
+        gz = _gz_of(f)
+        part = gz.with_name(gz.name + ".part")
+        with open(f, "rb") as src, gzip.open(part, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        os.replace(part, gz)
+        f.unlink()
+    made = sorted(f for f in logs_dir.glob(f"{ROTATED}*.log.gz") if f.is_file())  # by name: its UTC stamp
+    for old in made[:-keep] if keep > 0 else made:
+        old.unlink()
+    return made[-keep:] if keep > 0 else []
 
 
 # -- the keeper: a resident host (host.py) -----------------------------------------------------
@@ -232,6 +341,7 @@ def detach() -> None:
         held, _attachment = _attachment, None
     if held is not None:
         held.detach()
+    close_clients()  # T1021: the process going quiet keeps no connection to the server
     _alive[:] = [0.0, False]  # asked again next time
 
 
@@ -249,7 +359,7 @@ GONE_GRACE_S = 10.0  # ... and for at least this long
 
 
 def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, answers=None, ender=None,
-         alive=None, started_of=None, clock=time.monotonic, every: float | None = None) -> None:
+         alive=None, started_of=None, clock=time.monotonic, every: float | None = None, rotate=None) -> None:
     """The keeper's work: the server started (or the one running adopted: an orphan a keeper before left is never
     started twice), kept until the clients are gone (`stop`) or it is gone (`mongo stop` by hand), then shut down
     cleanly (stop), whether it started it or adopted it. 1.87.0 (the failed-tasks log, 2026-11-23: at 100% CPU one
@@ -257,7 +367,9 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
     only once GONE_PINGS pings in a row have failed over GONE_GRACE_S, and only when the process it started (its id
     and start time held) is gone too. The stand-ins (starter, answers, ender, alive, started_of, clock) are a test's.
     1.88.4: its end shuts the server down as `stop` does (its own shutdown, then a wait for its process to exit, never
-    a kill), and says so when it is still running."""
+    a kill), and says so when it is still running. T1021: while the server answers, its log is looked at every
+    ROTATE_CHECK_S (counted in looks, never timed) and rotated past ROTATE_BYTES (`rotate`, a test's stand-in for rotate_if_big); at its end this
+    process's clients are closed."""
     from . import proc
 
     starter, answers = starter or start, answers or running
@@ -273,11 +385,22 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
     def ours_alive() -> bool:
         return bool(pid) and born is not None and alive(pid) and started_of(pid) == born
 
-    misses, since = 0, None
+    rotate = rotate or (lambda: rotate_if_big(data_dir))
+    # its log looked at every so many looks, ROTATE_CHECK_S apart: counted, not timed (an answering server is never
+    # timed: the clock is for a silent one alone)
+    per_check = max(1, round(ROTATE_CHECK_S / every)) if every > 0 else 1
+    misses, since, looks = 0, None, 0
     try:
         while not stop.wait(every):
             if answers():
                 misses, since = 0, None
+                looks += 1
+                if looks % per_check == 0:  # a safe point: the server answers, nothing else under way
+                    try:
+                        if rotate():
+                            log(f"host mongo: its log passed {ROTATE_BYTES // 2**20} MB: rotated and compressed")
+                    except Exception as e:  # noqa: BLE001 - said; looked at again next time
+                        log(f"host mongo: its log was not rotated: {type(e).__name__}: {e}")
                 continue
             misses += 1
             since = clock() if since is None else since
@@ -291,6 +414,8 @@ def keep(data_dir: Path, stop: threading.Event, log=CURRENT, *, starter=None, an
                 log("host mongo: the server is still running after its shutdown: left running, not killed")
         except Exception as e:  # noqa: BLE001 - said; the keeper ends all the same
             log(f"host mongo: the server did not shut down cleanly: {type(e).__name__}: {e}")
+        finally:
+            close_clients()
 
 
 STOP_WAIT_S = 60.0  # what the server's own shutdown is given for its process to exit (1.88.4; 10 s and a kill before)
