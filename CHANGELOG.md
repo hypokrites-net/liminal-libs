@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Much less disk reading in the background: a series in which nothing changed is no longer read whole on every pass, and
+  a month's finished copy is no longer thrown away and made again because of a yearly bar.
+- MongoDB is asked through one connection that stays open instead of a new one every few seconds.
+- MongoDB's log starts a new file at each start and once it passes 50 MB. The three newest old ones are kept, compressed.
+- Address lookups, live recording and data checks take less time.
+
 ## 1.121.1 (2026-12-12)
 
 D61 deployment mode by the user's rule, "opt-in + inferred" (as Xiu reads it), and linked apps kept working.
