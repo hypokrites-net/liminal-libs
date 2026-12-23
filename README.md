@@ -5,6 +5,8 @@ repositories fit together; the naming: apps `liminal-<app>`, this library `limin
 `plugin-<app>-<name>`, the login app's `plugin-xiu-<name>` after Terminal XIU). Logging, from 1.116.0: every app,
 plugin and host is a `terminal.Terminal`, its `log` writing records to its process's own file (docs/LOGGING.md).
 
+Release notes: [CHANGELOG.md](CHANGELOG.md).
+
 - [liminal-charts](https://github.com/pcxmac-dev/liminal-charts): the charts app (its front, its pages, the data API and the command line);
 - [liminal-integrator](https://github.com/pcxmac-dev/liminal-integrator): the fetcher, which collects the data and serves it;
 - the plugins: `plugin-integrator-<name>`, one per data provider, and `plugin-platform-<name>`, the AI
