@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A service can be installed again through the platform when its network needs a change of the firewall: the admin who
+  approved it is no longer lost halfway. Whoever is not a proven admin is refused as before.
 - Much less disk reading in the background: a series in which nothing changed is no longer read whole on every pass, and
   a month's finished copy is no longer thrown away and made again because of a yearly bar.
 - MongoDB is asked through one connection that stays open instead of a new one every few seconds.

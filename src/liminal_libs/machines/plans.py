@@ -321,10 +321,20 @@ class Works:
             finally:
                 w.ended = self.clock()
                 w.done = True
-        # The approved work can itself ask a protected hook, e.g. a network change.
-        from ..apps import asking
+        # The approved work can itself ask a protected hook, e.g. a network change. The asking person's login goes with
+        # it, as with a platform's job: each such ask is checked against that live session again. Nothing is proven here.
+        from ..apps import as_user, asking, asking_login
 
-        w.thread = threading.Thread(target=asking.handed(body), name=f"{self.name}-{w.work}", daemon=True)
+        handed, login = asking.handed(body), asking_login()
+
+        def carried() -> None:
+            if login is None:
+                handed()
+                return
+            with as_user(login):
+                handed()
+
+        w.thread = threading.Thread(target=carried, name=f"{self.name}-{w.work}", daemon=True)
         w.thread.start()
         return w
 
