@@ -352,3 +352,37 @@ def test_a_late_firewall_cannot_reselect_itself_or_recreate_views_after_detach(s
     slow.finish()
     assert not web.firewall() and not fresh.describe()["reading"]
     assert web.world_view(make=False) is None and "_routes" not in web.__dict__
+
+
+def test_the_wait_for_a_read_ends_after_the_seconds_it_was_given():
+    """The other tests put a virtual clock in this place. Without a limit here the real page would stand still."""
+    given = []
+
+    class Done:
+        def wait(self, seconds=None):
+            given.append(seconds)
+
+    class Read:
+        done = Done()
+
+    worldweb._wait(Read, 0.4)
+    assert given == [0.4]
+
+
+def test_a_page_that_is_made_for_one_person_is_never_handed_to_another(slow_web):
+    """The page holds which keys the asking person has. Whoever asks meanwhile gets the page without them."""
+    web, _wall, view, _held = slow_web
+
+    class Active:
+        person, answer = object(), {"tables": ["of somebody else"]}
+        done = threading.Event()
+
+    Active.done.set()
+    view._asking = Active
+    said = web.world()
+    assert "of somebody else" not in str(said)
+    assert "still being read" in str(said)
+    # The same person who asks twice shares the one answer.
+    Active.person = None
+    assert web.world() == Active.answer
+    view._asking = None
