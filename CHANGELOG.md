@@ -60,6 +60,8 @@ Grok Bot's G1 (high): any local OS account could sign in to the login without a 
 - `host.owner_key(path)`: the IPC key's owner-only, made-once key file, for any key this account keeps (the login's
   sealing key, G2). A new key folder is made 0700. The test guard (pytest plugin) gives every run its own
   LIMINAL_SEAL_DIR, as it does LIMINAL_IPC_DIR.
+- The World Wide Web tab shows the traffic it already knows at once, names slow readings and fills them in on the next refresh.
+
 
 ## 1.118.3 (2026-12-07)
 

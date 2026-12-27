@@ -51,6 +51,12 @@ class HostsVia:
         return got
 
     # -- the facts ---------------------------------------------------------------------------------------------------
+    @property
+    def last_facts(self) -> dict | None:
+        """Only the facts already received. A status request must never make a service call."""
+        kept = self._facts
+        return dict(kept[1]) if kept else None
+
     def describe(self) -> dict:
         """The firewall's facts of its hosts database (rows, since, problem, mode, elsewhere, changes); with none
         serving, no rows and why."""
