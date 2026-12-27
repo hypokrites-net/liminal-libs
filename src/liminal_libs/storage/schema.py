@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS directory (
     seen     TEXT NOT NULL,                     -- date of the listing that included it
     PRIMARY KEY (source, ticker)
 );
+CREATE INDEX IF NOT EXISTS directory_ticker ON directory (ticker, kind);
 
 -- Changes to the listings, as each refresh finds them: listed (new), retired (gone from the active
 -- listings), relisted (back again), reassigned (the symbol now names another instrument: new FIGI).
@@ -530,6 +531,8 @@ MIGRATIONS = [
     # Futures contracts: live | ended | missing (no such contract month); checked = last probe date
     ("futures_contracts", "state", "TEXT"),
     ("futures_contracts", "checked", "TEXT"),
+    ("futures_contracts", "finished_on", "TEXT"),
+    ("futures_contracts", "finished_reason", "TEXT"),
     # When a symbol last finished syncing completely (for the per-symbol refresh interval).
     ("watchlist", "synced_at", "TEXT"),
     # The day its recent window of 1-second bars was filled from (None: not filled yet; collector.py
@@ -540,6 +543,11 @@ MIGRATIONS = [
     ("directory", "retired_on", "TEXT"),
     # A watched symbol no longer listed: its history is still filled, no new data is expected.
     ("watchlist", "retired_on", "TEXT"),
+    # Retirement applies to every feed. The end of history or a missing symbol is each feed's own answer.
+    ("watchlist", "finished_on", "TEXT"),
+    ("watchlist", "finished_reason", "TEXT"),
+    ("watchlist", "not_found_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("watchlist", "retry_on", "TEXT"),
     # Dataset file versions: checksum, publication time, origin (commit or sha256), local copy.
     ("dataset_files", "sha256", "TEXT"),
     ("dataset_files", "version_at", "TEXT"),

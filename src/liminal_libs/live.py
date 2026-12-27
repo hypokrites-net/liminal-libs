@@ -253,7 +253,8 @@ def wanted_stocks(store, now_ms: int, watchlists: bool = True) -> tuple[str, ...
     out = [t.upper() for t in out if isinstance(t, str) and 0 < len(t) <= 32]
     # US stocks alone: the streams are the US market's (a listing abroad, 7203.T, has none here)
     stocks = (t for t in dict.fromkeys(out)
-              if any(w["asset"] == "stock" and not is_foreign(w.get("exchange")) for w in store.watchlist(ticker=t)))
+              if any(w["asset"] == "stock" and not is_foreign(w.get("exchange"))
+                     and not w.get("retired_on") and not w.get("retry_on") for w in store.watchlist(ticker=t)))
     return tuple(t for _, t in zip(range(MAX_STOCKS), stocks))
 
 

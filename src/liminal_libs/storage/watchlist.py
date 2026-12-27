@@ -21,9 +21,15 @@ class WatchlistStore:
         `asset`/`source_ticker`/`invert`/`rank` describe non-stock symbols (see symbols.resolve)."""
         with self.conn:
             for t in tickers:
+                # A feed added after the delisting still has the same last listed day.
+                retired = None
+                if asset in (None, "stock"):
+                    retired = self.conn.execute(
+                        "SELECT MAX(retired_on) FROM directory WHERE ticker=? AND kind='stock' "
+                        "HAVING COUNT(*)=COUNT(retired_on)", (t.upper(),)).fetchone()
                 self.conn.execute(
                     "INSERT INTO watchlist (source, ticker, resolution, added_at, exchange, asset, source_ticker, "
-                    "invert, rank) VALUES (?, ?, ?, ?, ?, COALESCE(?, 'stock'), ?, ?, ?) "
+                    "invert, rank, retired_on) VALUES (?, ?, ?, ?, ?, COALESCE(?, 'stock'), ?, ?, ?, ?) "
                     "ON CONFLICT (source, ticker) DO UPDATE SET resolution=excluded.resolution, "
                     "exchange=COALESCE(excluded.exchange, watchlist.exchange), "
                     "asset=CASE WHEN ? IS NULL THEN watchlist.asset ELSE excluded.asset END, "
@@ -33,7 +39,7 @@ class WatchlistStore:
                     "backfilled_to=CASE WHEN watchlist.resolution=excluded.resolution "
                     "THEN watchlist.backfilled_to END",
                     (source, t.upper(), resolution, _now(), exchange, asset, source_ticker, int(invert), rank,
-                     asset, asset, asset),
+                     retired[0] if retired else None, asset, asset, asset),
                 )
 
     def watch_spec(self, source: str, spec, resolution: str = "auto") -> None:
@@ -51,18 +57,35 @@ class WatchlistStore:
         first_trade), `state` live | ended | missing, `last_trade` its last session once ended."""
         with self.conn:
             self.conn.execute(
-                "INSERT OR REPLACE INTO futures_contracts (source, product, ticker, first_trade, last_trade, state, checked) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO futures_contracts (source, product, ticker, first_trade, last_trade, state, checked) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source, ticker) DO UPDATE SET "
+                "product=excluded.product, first_trade=excluded.first_trade, last_trade=excluded.last_trade, "
+                "state=excluded.state, checked=excluded.checked, finished_on=NULL, finished_reason=NULL "
+                "WHERE futures_contracts.finished_on IS NULL OR futures_contracts.first_trade IS NOT excluded.first_trade",
                 (source, product, ticker, month.isoformat(), last_trade.isoformat() if last_trade else None,
                  state, checked.isoformat()))
 
     def contracts(self, source: str, product: str) -> list[dict]:
         cur = self.conn.execute(
-            "SELECT ticker, first_trade, last_trade, state, checked FROM futures_contracts "
+            "SELECT ticker, first_trade, last_trade, state, checked, finished_on, finished_reason FROM futures_contracts "
             "WHERE source=? AND product=? ORDER BY first_trade", (source, product))
         d = lambda v: date.fromisoformat(v) if v else None  # noqa: E731
-        return [{"ticker": t, "month": d(f), "last_trade": d(l), "state": s, "checked": d(c)}
-                for t, f, l, s, c in cur]
+        return [{"ticker": t, "month": d(f), "last_trade": d(l), "state": s, "checked": d(c),
+                 "finished": bool(end), "finished_on": d(end), "finished_reason": why}
+                for t, f, l, s, c, end, why in cur]
+
+    def finish_contract(self, source: str, ticker: str, month: date, day: date, reason: str) -> bool:
+        """Finish only this contract month. A one-digit year ticker is used again a decade later."""
+        with self.conn:
+            return bool(self.conn.execute(
+                "UPDATE futures_contracts SET finished_on=?, finished_reason=? WHERE source=? AND ticker=? "
+                "AND first_trade=? AND state='ended' AND finished_on IS NULL",
+                (day.isoformat(), reason, source, ticker, month.isoformat())).rowcount)
+
+    def watched_ranks(self, source: str, product: str) -> set[int]:
+        """The ranks of one continuous product that need the contracts' history."""
+        return {r for (r,) in self.conn.execute(
+            "SELECT rank FROM watchlist WHERE source=? AND asset='future' AND source_ticker=?", (source, product))}
 
     def set_rolls(self, source: str, product: str, rank: int, schedule: list[tuple[date, str]]) -> None:
         with self.conn:
@@ -129,7 +152,8 @@ class WatchlistStore:
     def watch_counts(self) -> dict[tuple[str, str], int]:
         """{(feed, asset class): symbols watched}, open ones only (a closed archive's are filled)."""
         return {(s, a or "stock"): n for s, a, n in self.conn.execute(
-            "SELECT source, asset, COUNT(*) FROM watchlist WHERE closed_at IS NULL GROUP BY source, asset")}
+            "SELECT source, asset, COUNT(*) FROM watchlist WHERE closed_at IS NULL AND finished_on IS NULL "
+            "GROUP BY source, asset")}
 
     def watch_exchanges(self) -> dict[str, set[str]]:
         """{feed: {MIC}}: the exchanges outside the US its open stock rows are listed on (their days
@@ -138,7 +162,8 @@ class WatchlistStore:
 
         out: dict[str, set[str]] = {}
         for s, x in self.conn.execute("SELECT DISTINCT source, exchange FROM watchlist WHERE closed_at IS NULL "
-                                      "AND (asset IS NULL OR asset='stock') AND exchange IS NOT NULL"):
+                                      "AND finished_on IS NULL AND (asset IS NULL OR asset='stock') "
+                                      "AND exchange IS NOT NULL"):
             if is_foreign(x):
                 out.setdefault(s, set()).add(x)
         return out
@@ -159,7 +184,8 @@ class WatchlistStore:
         of symbols, per-symbol code asks for its own rows rather than scanning them all)."""
         sql = (
             "SELECT source, ticker, resolution, backfilled_to, exchange, listed_from, figi, checked_at, "
-            "name, kind, asset, source_ticker, invert, rank, synced_at, closed_at, retired_on, seconds_from FROM watchlist"
+            "name, kind, asset, source_ticker, invert, rank, synced_at, closed_at, retired_on, seconds_from, "
+            "finished_on, finished_reason, not_found_count, retry_on FROM watchlist"
         )
         where, params = [], []
         if source:
@@ -179,8 +205,10 @@ class WatchlistStore:
              "listed_from": d(lf), "figi": f, "checked_at": d(c), "name": n, "kind": k,
              "asset": a or "stock", "source_ticker": st or t, "invert": bool(inv), "rank": rk or 1,
              "synced_at": datetime.fromisoformat(sy) if sy else None,
-             "closed_at": datetime.fromisoformat(cl) if cl else None, "retired_on": d(ret), "seconds_from": d(sf)}
-            for s, t, r, b, e, lf, f, c, n, k, a, st, inv, rk, sy, cl, ret, sf
+             "closed_at": datetime.fromisoformat(cl) if cl else None, "retired_on": d(ret), "seconds_from": d(sf),
+             "finished": bool(end), "finished_on": d(end), "finished_reason": why,
+             "not_found_count": misses, "retry_on": d(retry)}
+            for s, t, r, b, e, lf, f, c, n, k, a, st, inv, rk, sy, cl, ret, sf, end, why, misses, retry
             in self.conn.execute(sql + " ORDER BY source, ticker", params)
         ]
 
@@ -198,10 +226,50 @@ class WatchlistStore:
             return self.conn.execute(sql, args).rowcount
 
     def set_retired(self, ticker: str, day: date | None) -> int:
-        """Mark a watched symbol retired (no longer listed) on every feed, or clear the mark (None)."""
+        """Retire the stock on every feed, or reopen it when the directory reports its return."""
         with self.conn:
-            return self.conn.execute("UPDATE watchlist SET retired_on=? WHERE ticker=? AND asset IN ('stock', 'future')",
-                                     (day.isoformat() if day else None, ticker.upper())).rowcount
+            if day is None:
+                return self._reopen_stocks([ticker.upper()])
+            return self.conn.execute("UPDATE watchlist SET retired_on=? WHERE ticker=? AND asset='stock'",
+                                     (day.isoformat(), ticker.upper())).rowcount
+
+    def _reopen_stocks(self, tickers: Iterable[str]) -> int:
+        """In the directory transaction, make returning or reassigned stocks due for an identity check."""
+        return self.conn.executemany(
+            "UPDATE watchlist SET retired_on=NULL, finished_on=NULL, finished_reason=NULL, "
+            "not_found_count=0, retry_on=NULL, checked_at=NULL, synced_at=NULL, closed_at=NULL "
+            "WHERE ticker=? AND asset='stock'", [(t,) for t in tickers]).rowcount
+
+    def finish_symbol(self, source: str, ticker: str, day: date, reason: str) -> bool:
+        """Return true once, on the transition. Keep the listing identity and all stored history."""
+        with self.conn:
+            return bool(self.conn.execute(
+                "UPDATE watchlist SET finished_on=?, finished_reason=?, retry_on=NULL, not_found_count=0, "
+                "checked_at=CASE WHEN ?='not found' THEN ? ELSE checked_at END "
+                "WHERE source=? AND ticker=? AND retired_on IS NOT NULL AND finished_on IS NULL",
+                (day.isoformat(), reason, reason, day.isoformat(), source, ticker.upper())).rowcount)
+
+    def request_symbol(self, ticker: str, source: str | None = None) -> None:
+        """A named request may check a finished or missing symbol again. Keep its retirement boundary."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE watchlist SET finished_on=NULL, finished_reason=NULL, retry_on=NULL, not_found_count=0, "
+                "checked_at=NULL, synced_at=NULL, closed_at=NULL WHERE ticker=? AND (finished_on IS NOT NULL "
+                "OR retry_on IS NOT NULL)" + (" AND source=?" if source else ""),
+                (ticker.upper(), source) if source else (ticker.upper(),))
+
+    def set_missing(self, source: str, ticker: str, day: date, retry: date) -> None:
+        """Remember a symbol refusal separately from outages and plan refusals."""
+        with self.conn:
+            self.conn.execute(
+                "UPDATE watchlist SET checked_at=?, retry_on=?, not_found_count=not_found_count+1 "
+                "WHERE source=? AND ticker=? AND finished_on IS NULL",
+                (day.isoformat(), retry.isoformat(), source, ticker.upper()))
+
+    def clear_missing(self, source: str, ticker: str) -> None:
+        with self.conn:
+            self.conn.execute("UPDATE watchlist SET retry_on=NULL, not_found_count=0 WHERE source=? AND ticker=?",
+                              (source, ticker.upper()))
 
     def move_resolution(self, source: str, tickers: Iterable[str], old: str, new: str, asset: str = "stock") -> int:
         """Move a feed's symbols of an asset class at `old` resolution to `new`, their backfill kept

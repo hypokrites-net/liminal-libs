@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+The collector now stops asking a feed for a delisted stock once it has saved the available
+history or the feed no longer recognizes the symbol. Other feeds can still fill gaps through
+the last listed day. A new listing, a change of issuer or a request for that symbol can start
+collection again. Expired futures contracts stop receiving requests while their products keep
+updating.
+
+If a feed cannot find a stock that is still listed, the collector checks the directory and
+waits a day, then a week, then 30 days between attempts. The watchlist shows when and why each
+feed finished. Each run reports how many symbol requests it skipped.
+
 ## 1.118.3 (2026-12-07)
 
 T47b (O17): Linux appends to no log on another system's drive. The O17 probe

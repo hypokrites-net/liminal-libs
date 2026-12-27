@@ -53,7 +53,9 @@ class DirectoryStore:
         marks = ",".join("?" * len(tickers_types))
         return [r[0] for r in self.conn.execute(
             f"""SELECT d.ticker FROM directory d JOIN instrument_details x ON x.source=d.source AND x.ticker=d.ticker
+                LEFT JOIN watchlist w ON w.source=d.source AND w.ticker=d.ticker
                 WHERE d.source=? AND d.kind='stock' AND d.type IN ({marks}) AND x.updated_at < ?
+                AND d.retired_on IS NULL AND w.retired_on IS NULL AND w.retry_on IS NULL
                 ORDER BY x.updated_at LIMIT ?""", (source, *tickers_types, cutoff, limit))]
 
     def icon_link_changes(self, source: str) -> list[str]:
@@ -61,7 +63,11 @@ class DirectoryStore:
         out = []
         for ticker, url, data in self.conn.execute(
                 "SELECT i.ticker, i.url, x.data FROM icons i JOIN instrument_details x "
-                "ON x.source=i.source AND x.ticker=i.ticker WHERE i.source=? AND i.data IS NOT NULL", (source,)):
+                "ON x.source=i.source AND x.ticker=i.ticker "
+                "LEFT JOIN directory d ON d.source=i.source AND d.ticker=i.ticker "
+                "LEFT JOIN watchlist w ON w.source=i.source AND w.ticker=i.ticker "
+                "WHERE i.source=? AND i.data IS NOT NULL AND d.retired_on IS NULL AND w.retired_on IS NULL "
+                "AND w.retry_on IS NULL", (source,)):
             current = ((json.loads(data).get("branding") or {}).get("icon_url"))
             if current and current != url:
                 out.append(ticker)
@@ -122,6 +128,10 @@ class DirectoryStore:
                                   [(day, source, t) for t in gone])
             self.conn.executemany("INSERT OR REPLACE INTO listing_events VALUES (?, ?, ?, ?, ?, ?)",
                                   [(source, t, kind, day, e, d) for t, e, d in events])
+            if kind == "stock":
+                self.conn.executemany("UPDATE watchlist SET retired_on=? WHERE ticker=? AND asset='stock'",
+                                      [(day, t) for t in gone])
+                self._reopen_stocks(set(out["relisted"] + out["reassigned"]))
         self._wrote()
         return out
 
@@ -192,9 +202,11 @@ class DirectoryStore:
         marks = ",".join("?" * len(types))
         sql = f"""SELECT d.ticker FROM directory d
                   LEFT JOIN icons i ON i.source=d.source AND i.ticker=d.ticker
+                  LEFT JOIN watchlist w ON w.source=d.source AND w.ticker=d.ticker
                   LEFT JOIN market_snapshot s ON s.source=d.source AND s.ticker=d.ticker
                        AND s.day=(SELECT MAX(day) FROM market_snapshot WHERE source=d.source)
                   WHERE d.source=? AND d.kind='stock' AND d.type IN ({marks}) AND i.ticker IS NULL AND d.retired_on IS NULL
+                       AND w.retired_on IS NULL AND w.retry_on IS NULL
                   ORDER BY COALESCE(s.close * s.volume, 0) DESC, d.ticker LIMIT ?"""
         return [r[0] for r in self.conn.execute(sql, [source, *types, limit])]
 
