@@ -58,6 +58,7 @@ class SyncResult:
     stopped: str | None = None
     skipped: int = 0  # symbols refreshed recently enough to leave for a later run
     messages: list[str] = field(default_factory=list)
+    requests_not_sent: int = 0  # one per symbol or contract passed over, not an estimate of pages
 
 
 def now_et() -> datetime:
@@ -156,17 +157,33 @@ def resolve_resolution(
     for every symbol of that class for a week instead of probing each one again; a stock plan
     is probed with a symbol every plan covers (PROBE_TICKERS), so one symbol's own refusal never
     stands for the class."""
+    probe = PROBE_TICKERS.get(asset) or fetch or ticker
+    if asset == "stock":
+        if any(w.get("finished") for w in store.watchlist(source.name, ticker)):
+            return None
+        # A shared probe is still a request for that stock, even when resolving a different one.
+        for sample in (probe, "MSFT", "SPY"):
+            if not any(w.get("retired_on") or w.get("retry_on") for w in store.watchlist(source.name, sample)):
+                probe = sample
+                break
+        else:
+            return None
     for resolution in source.resolutions(asset):
         ok = known = store.entitlement(source.name, asset, resolution)
         if ok is None:
             try:
-                ok = source.is_entitled(resolution, PROBE_TICKERS.get(asset) or fetch or ticker, asset)
+                ok = source.is_entitled(resolution, probe, asset)
             except Paused as e:
                 raise StopRun(str(e)) from e
             except BudgetExhausted as e:
                 raise StopRun(f"request cap reached ({e})") from e
             except RateLimited as e:
                 raise StopRun(f"rate limited ({e.message})", strike=True) from e
+            except SourceError as e:
+                if asset != "stock" or ticker == probe or not _missing_symbol(e):
+                    raise
+                log(f"{ticker}: could not check resolution with {probe} ({e})")
+                return None
             store.set_entitlement(source.name, asset, resolution, ok)
         if ok:
             log(f"{ticker}: finest resolution on your plan is '{resolution}'")
@@ -399,6 +416,59 @@ def retired_end(item: dict) -> datetime | None:
     return datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=ET) if day else None
 
 
+MISSING_RETRY_DAYS = (1, 7, 30)  # a listed stock a feed does not find: asked again after these
+
+
+def _waiting(item: dict, today: date) -> bool:
+    """Whether a feed is not to be asked for a symbol now. A retry day further off than any wait was written by a
+    clock that ran ahead, and holds nothing back."""
+    retry = item.get("retry_on")
+    return bool(item.get("finished") or (retry and today < retry <= today + timedelta(days=MISSING_RETRY_DAYS[-1])))
+
+
+def _finish(store: Store, item: dict, today: date, reason: str, log: Log) -> None:
+    """End work on this feed alone. Only the writer that changed the row reports it."""
+    feed, ticker = item["source"], item["ticker"]
+    if store.finish_symbol(feed, ticker, today, reason):
+        log(f"{ticker}: finished at {feed} on {today} ({reason})")
+    item.update(_watch_row(store, feed, ticker, log) or {})
+
+
+def _missing_symbol(error: SourceError) -> bool:
+    """A missing import, a plan restriction and a refusal in words are separate answers, even with a 404 status."""
+    from . import killswitch
+
+    return error.status == 404 and not isinstance(error, (NotHeld, NotEntitled)) and not killswitch.is_refusal(error, 404)
+
+
+def _not_found(source: DataSource, store: Store, item: dict, today: date, error: SourceError, log: Log) -> bool:
+    """A missing symbol answers a retirement. Otherwise check the directory and retry at growing intervals."""
+    if item["asset"] != "stock" or not _missing_symbol(error):
+        return False
+    ticker = item["ticker"]
+    row = _watch_row(store, source.name, ticker, log)
+    if row is None:
+        return True
+    item.update(row)
+    if _waiting(item, today):
+        return True
+    if item.get("retired_on"):
+        _finish(store, item, today, "not found", log)
+        return True
+    misses = item["not_found_count"]
+    retry = today + timedelta(days=MISSING_RETRY_DAYS[min(misses, 2)])
+    store.set_missing(source.name, ticker, today, retry)
+    if not misses and callable(getattr(source, "listings", None)):
+        # One directory read serves all the day's first misses, including the other symbols in this run.
+        refresh_directory(source, store, today, log)
+    item.update(_watch_row(store, source.name, ticker, log) or {})
+    if item.get("retired_on"):
+        _finish(store, item, today, "not found", log)
+    elif item.get("retry_on"):
+        log(f"{ticker}: not found at {source.name}, next check {retry}")
+    return True
+
+
 def _plan(store: Store, me: FeedProfile, feeds: dict[str, FeedProfile], ticker: str, asset: str, timespan: str,
           floor: date, now: datetime, listed_from: date | None = None, stop: datetime | None = None,
           exchange: str | None = None, planner: Planner | None = None) -> list[tuple[int, int]]:
@@ -444,7 +514,8 @@ def sync_bars(
     saved = 0
     for i, (a, b) in enumerate(reversed(gaps)):
         try:
-            n, newest = _fill(source, store, ticker, timespan, a, b, fetch, asset, invert, frontier=b >= edge,
+            n, newest = _fill(source, store, ticker, timespan, a, b, fetch, asset, invert,
+                              frontier=b >= edge and (stop is None or b < ms(stop)),
                               exchange=exchange)
         except NotEntitled as e:
             if i == 0:
@@ -462,7 +533,7 @@ REFETCH_MAX = 10  # requests a symbol's fetch may spend asking again for bars th
 
 def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fetch: str, invert: bool, since_ms: int,
                    me: FeedProfile, feeds: dict[str, FeedProfile], log: Log = CURRENT,
-                   exchange: str | None = None) -> dict:
+                   exchange: str | None = None, stop: datetime | None = None) -> dict:
     """Check what a symbol's fetch just stored against the feed's own finer bars (baddata.inconsistent:
     a day within its minutes, a minute within its seconds), ask the feed once more for each bar that
     fails (at most REFETCH_MAX requests; a different answer is stored as a correction, the first kept
@@ -487,6 +558,10 @@ def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fe
                 break
             a = int(row.ts)
             b = a + (86_400_000 if timespan == "day" else 60_000)
+            if stop:
+                b = min(b, ms(stop))
+                if a >= b:
+                    continue
             out["asked"] += 1
             with _pull(store, source.name, "recheck", log, ticker=ticker, asset=asset, timespan=timespan,
                        start_ms=a, end_ms=b):  # the second answer is a pull of the fetch cache like the first (1.64.0)
@@ -496,6 +571,8 @@ def verify_fetched(source: DataSource, store: Store, ticker: str, asset: str, fe
                                                                asset=asset))
                             for x in p if int(x["t"]) == a]
                 except SourceError as e:  # no second answer: the check prunes it as it stands
+                    if _missing_symbol(e):
+                        raise
                     log(f"{ticker} {timespan}: could not ask {source.name} again ({e})")
                     page = []
                 again = page[0] if page else None
@@ -561,6 +638,7 @@ FUTURES_SCHEDULES = 20
 
 ROLL_HORIZON_DAYS = 150  # contracts expiring this far ahead can matter for the roll
 CONTRACT_LEAD_DAYS = 120  # a contract is fetched from this long before its month (covers its time as front)
+CONTRACT_MONTH_DAYS = 31  # past this, counted from its month's first day, a contract no longer trades
 ENDED_AFTER_DAYS = 5  # no session bar for this long: the contract has expired
 
 
@@ -577,6 +655,7 @@ def _windows(schedule: list[tuple[date, str]]) -> list[tuple[str, date, date]]:
 
 def sync_future(
     source: DataSource, store: Store, item: dict, floor: date, today: date, log: Log = CURRENT,
+    result: SyncResult | None = None,
 ) -> int:
     """Continuous futures: candidate contracts -> official session bars -> roll schedule ->
     intraday bars of each held contract over the sessions it was held.
@@ -598,11 +677,17 @@ def sync_future(
                                                                today - timedelta(days=1), product) if s.day < today),
                    default=today - timedelta(days=1))
     saved = 0
+    lost: set[str] = set()  # contracts the feed did not find this time, though they may still trade
     for month, tickers in candidate_contracts(product, floor - timedelta(days=31), horizon):
         # a record is this month's only when its month is this one: a one-digit year names a contract
         # each decade (ESZ6: December 2016 and 2026), and the older one ended kept the new one unasked
         recs = [known[t] for t in tickers if t in known and known[t]["month"] == month]
-        if any(r["state"] == "ended" for r in recs):
+        past = next((r for r in recs if r["state"] == "ended" or (r["last_trade"] and r["last_trade"] < today)), None)
+        if past:
+            if past["state"] != "ended":
+                store.set_contract(source.name, product, past["ticker"], month, "ended", past["last_trade"], today)
+            if result is not None and past["finished"]:
+                result.requests_not_sent += 1
             continue
         live = next((r for r in recs if r["state"] == "live"), None)
         if live is None and recs and len(recs) == len(tickers) and all(r["state"] == "missing" for r in recs):
@@ -624,22 +709,39 @@ def sync_future(
             if start > end:
                 store.set_contract(source.name, product, t, month, "pending", None, today)
                 break
-            with _pull(store, source.name, "future", log, ticker=t, asset="future", timespan="day"):
-                for page in _guard(source.bar_pages(t, start, end, "day", asset="future")):
-                    saved += store.upsert_bars(source.name, t, "day", 1, page)
+            try:
+                with _pull(store, source.name, "future", log, ticker=t, asset="future", timespan="day"):
+                    for page in _guard(source.bar_pages(t, start, end, "day", asset="future")):
+                        saved += store.upsert_bars(source.name, t, "day", 1, page)
+            except SourceError as e:
+                if not _missing_symbol(e):
+                    raise
+                over = today > month + timedelta(days=CONTRACT_MONTH_DAYS)
+                if stored and _ms_to_date(stored[1]) >= month - timedelta(days=CONTRACT_LEAD_DAYS):
+                    if not over or _ms_to_date(stored[1]) >= today - timedelta(days=ENDED_AFTER_DAYS):
+                        # Its month is not over, or it traded days ago: old bars may only mean that nothing ran here
+                        # for a while. Asked again next time; the product's other contracts go on.
+                        log(f"{t}: not found at {source.name}, though it may still trade; asked again next time")
+                        lost.add(t)
+                        break
+                    store.set_contract(source.name, product, t, month, "ended", _ms_to_date(stored[1]), today)
+                    _finish_contract(store, source.name, t, month, today, "not found", log)
+                    break
+                store.set_contract(source.name, product, t, month, "missing" if over else "pending", None, today)
+                continue
             stored = store.bar_range(source.name, t, "day")
             if stored is None:
                 store.set_contract(source.name, product, t, month, "missing" if month < today else "pending", None, today)
                 continue  # try the other naming
-            ended = _ms_to_date(stored[1]) < today - timedelta(days=ENDED_AFTER_DAYS)
-            store.set_contract(source.name, product, t, month, "ended" if ended else "live",
-                               _ms_to_date(stored[1]) if ended else None, today)
+            expired = _ms_to_date(stored[1]) < today - timedelta(days=ENDED_AFTER_DAYS)
+            store.set_contract(source.name, product, t, month, "ended" if expired else "live",
+                               _ms_to_date(stored[1]) if expired else None, today)
             for other in tickers:  # this month's contract has one name: the others never exist
                 if other != t:
                     store.set_contract(source.name, product, other, month, "missing", None, today)
             break
 
-    volumes, expiries = {}, {}
+    volumes, expiries, ended = {}, {}, {}
     for c in store.contracts(source.name, product):
         if c["state"] not in ("live", "ended"):
             continue
@@ -648,19 +750,49 @@ def sync_future(
         # Live contracts: provisional expiry after their month; the roll also moves on when
         # the held contract stops trading.
         expiries[c["ticker"]] = c["last_trade"] or (c["month"] + timedelta(days=62))
+        if c["state"] == "ended":
+            ended[c["ticker"]] = c
     schedule = [(d, t) for d, t in roll_schedule(volumes, expiries, rank) if d >= floor]
     store.set_rolls(source.name, product, rank, schedule)
-    if not schedule:
+    windows = [(t, a, b) for t, a, b in _windows(schedule) if t not in ended and t not in lost]
+    # A contract can have served several ranks (NQ2! before NQ1!). Finish the whole held
+    # interval together so the first rank to run cannot strand the other rank's history.
+    unfinished = {t: c for t, c in ended.items() if not c["finished"]}
+    if unfinished:
+        held = {}
+        for r in store.watched_ranks(source.name, product) | {rank}:
+            sessions = schedule if r == rank else roll_schedule(volumes, expiries, r)
+            for d, t in sessions:
+                if t in unfinished and floor <= d <= expiries[t]:
+                    a, b = held.get(t, (d, d))
+                    held[t] = min(d, a), max(d, b)
+        for t, c in unfinished.items():
+            if t in held:
+                windows.append((t, *held[t]))
+            else:
+                _finish_contract(store, source.name, t, c["month"], today, "history complete", log)
+    if not windows:
         return saved
 
     resolution = item["resolution"]
     if resolution == "auto":
-        resolution = resolve_resolution(source, store, ticker, log, asset="future", fetch=schedule[-1][1])
+        probe = next((t for t, _, _ in reversed(windows) if t not in ended), windows[-1][0])
+        try:
+            resolution = resolve_resolution(source, store, ticker, log, asset="future", fetch=probe)
+        except SourceError as e:
+            if not _missing_symbol(e) or probe not in ended:
+                raise
+            _finish_contract(store, source.name, probe, ended[probe]["month"], today, "not found", log)
+            return saved
         if resolution is None:
             return saved
-    for contract, first, last in _windows(schedule):
-        start, end = first - timedelta(days=1), (today if contract == schedule[-1][1] else last)
+    for contract, first, last in windows:
+        start = first - timedelta(days=1)
+        if contract in ended:
+            saved += _final_contract_bars(source, store, ended[contract], resolution, start, last, today, log)
+            continue
         stored = store.bar_range(source.name, contract, resolution)
+        end = today if contract == schedule[-1][1] else last
         if stored is None:
             pages = source.bar_pages(contract, start, end, resolution, asset="future")
         elif _ms_to_date(stored[0]) > start:  # backward fill keeps stored data contiguous
@@ -674,6 +806,33 @@ def sync_future(
             for page in _guard(pages):
                 saved += store.upsert_bars(source.name, contract, resolution, 1, page)
     return saved
+
+
+def _final_contract_bars(source: DataSource, store: Store, contract: dict, resolution: str,
+                         start: date, last: date, today: date, log: Log) -> int:
+    """Fill both ends of an expired contract once. Empty nights and weekends at the edges are final."""
+    ticker, saved, reason = contract["ticker"], 0, "history complete"
+    stored = store.bar_range(source.name, ticker, resolution)
+    spans = [(start, last)]
+    if stored:
+        lo, hi = map(_ms_to_date, stored)
+        spans = [(a, b) for a, b in ((start, min(last, lo)), (max(start, hi), last)) if a < b]
+    try:
+        for a, b in spans:
+            with _pull(store, source.name, "future", log, ticker=ticker, asset="future", timespan=resolution):
+                for page in _guard(source.bar_pages(ticker, a, b, resolution, asset="future")):
+                    saved += store.upsert_bars(source.name, ticker, resolution, 1, page)
+    except SourceError as e:
+        if not _missing_symbol(e):
+            raise
+        reason = "not found"
+    _finish_contract(store, source.name, ticker, contract["month"], today, reason, log)
+    return saved
+
+
+def _finish_contract(store: Store, feed: str, ticker: str, month: date, today: date, reason: str, log: Log) -> None:
+    if store.finish_contract(feed, ticker, month, today, reason):
+        log(f"{ticker}: finished at {feed} on {today} (expired, {reason})")
 
 
 # -- listing / identity --------------------------------------------------------
@@ -747,16 +906,22 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
     Costs one request per ticker per week.
     """
     ticker, checked = item["ticker"], item["checked_at"]
+    if _waiting(item, today):
+        return Listing(False)
     away = store.kv_json(ELSEWHERE_KEY, {}).get(ticker)
     if away and away.get("pinned") == item["exchange"] and ticker in listed_elsewhere(store, today):
         return Listing(False)  # on another exchange than watched, not known to be the same: asked weekly
-    if checked and (today - checked).days < LISTING_RECHECK_DAYS and store.details(source.name, ticker):
+    final_check = item.get("retired_on") and checked and checked >= item["retired_on"] and not away
+    if checked and not item.get("retry_on") and (final_check or (
+            (today - checked).days < LISTING_RECHECK_DAYS and store.details(source.name, ticker))):
         return Listing(True, item["listed_from"])
     # Another feed checked this ticker this week: share its answer instead of asking again, if it
     # says who the instrument is (a listing date or FIGI: Alpaca's asset record has neither, and
     # sharing it blanked Massive's listing date and replaced its reference record, logo link and all).
     for other in store.watchlist(ticker=ticker):
-        if (other["source"] != source.name and other["checked_at"] and (other["listed_from"] or other["figi"])
+        if (not item.get("retired_on") and not item.get("retry_on") and not other.get("retry_on")
+                and not other.get("finished") and other["source"] != source.name and other["checked_at"]
+                and (other["listed_from"] or other["figi"])
                 and (today - other["checked_at"]).days < LISTING_RECHECK_DAYS and store.details(other["source"], ticker)):
             listed = other["listed_from"] or item["listed_from"]
             store.set_listing(source.name, ticker, listed, other["figi"] or item["figi"], other["checked_at"],
@@ -769,6 +934,10 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
     except NotEntitled as e:
         log(f"{ticker}: reference data not available ({e.message}); collecting without a listing check")
         return Listing(True, item["listed_from"])
+    except SourceError as e:
+        if _not_found(source, store, item, today, e, log):
+            return Listing(False)
+        raise
 
     # A record that says who the instrument is (a listing date or FIGI: Massive's) speaks for every
     # feed. Alpaca's has neither, and its status is its own (inactive there need not mean delisted):
@@ -776,8 +945,13 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
     identity = bool(inst.list_date or inst.figi)
     if not inst.active:
         raw = (inst.details or {}).get("delisted_utc")
-        if raw or identity:
-            gone = date.fromisoformat(raw[:10]) if raw else (item.get("retired_on") or today)  # not moved on each check
+        if not item.get("retired_on") and store.directory_lists(ticker, today - timedelta(days=LISTING_RECHECK_DAYS)):
+            # one record against the exchange's own list: the list retires it when it is really gone
+            log(f"{ticker}: inactive on {source.name}, but still in the directory of listings; not marked retired")
+        elif raw or identity:
+            gone = item.get("retired_on") or today
+            if raw:
+                gone = min(gone, date.fromisoformat(raw[:10]))  # a feed cannot extend the directory's last day
             if item.get("retired_on") != gone:
                 store.set_retired(ticker, gone)
                 log(f"{ticker}: no longer listed (since {gone}); marked retired, history still filled")
@@ -799,6 +973,15 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
         # per feed per run and, never finishing its minutes, held back every stock's 1-second pass.
         # Followed to the exchanges the directory lists only: off them (OTC) it is delisted here.
         how = _same_instrument(store, ticker, inst)
+        if item.get("retired_on") and (how is None or mic not in DIRECTORY_EXCHANGES):
+            # Gone from the exchanges collected here (to OTC), or its symbol used elsewhere since: until its last listed
+            # day the symbol was the watched stock's, so that history is filled, and it is not asked about every week.
+            store.set_listing(source.name, ticker, item["listed_from"], item["figi"], today)
+            if how:
+                store.set_details(source.name, ticker, inst.details or {"unavailable": "no reference record"})
+            if away:
+                store.kv_update(ELSEWHERE_KEY, lambda m: {t: v for t, v in m.items() if t != ticker}, {})
+            return Listing(True, item["listed_from"])
         if how is None or mic not in DIRECTORY_EXCHANGES:
             store.set_listing(source.name, ticker, item["listed_from"], item["figi"], today)  # checked: in a week again
             store.kv_update(ELSEWHERE_KEY, lambda m: {**m, ticker: {"mic": mic, "pinned": item["exchange"],
@@ -811,8 +994,10 @@ def check_listing(source: DataSource, store: Store, item: dict, today: date, log
         log(f"{ticker}: moved from {item['exchange']} to {mic} (the same {how}); followed there")
     if away:  # where it is watched now: no longer skipped
         store.kv_update(ELSEWHERE_KEY, lambda m: {t: v for t, v in m.items() if t != ticker}, {})
-    if item.get("retired_on") and identity and mic:
-        store.set_retired(ticker, None)  # listed and active on its exchange: its history goes on again
+    # A record may still say "active" after the last day, so the directory alone lifts a retirement, except of a
+    # stock it never had, which was retired by such a record.
+    if item.get("retired_on") and identity and mic and not store.directory_identity(ticker):
+        store.set_retired(ticker, None)
         log(f"{ticker}: listed on {mic} and active; retired mark ({item['retired_on']}) cleared")
 
     # The previous issuer's data is on every feed watching the ticker (Tiingo's and Alpaca's too),
@@ -1038,6 +1223,21 @@ def _count_failure(feed: str, e: SourceError, fails: int) -> int:
     return fails
 
 
+KNOWN_MISSING = 5  # listed stocks in a row a feed served before and now does not find: the feed is at fault
+
+
+def _count_missing(feed: str, item: dict, missing: int) -> int:
+    """A "not found" counted. One stock can go; a feed that no longer finds stock after stock that it served before,
+    all still listed, has a fault of its own, and the run stops as for any outage, before every stock is put off.
+    Those it never served, and retired ones, say nothing about it. Returns the count in a row."""
+    if item.get("retired_on") or not item.get("synced_at"):
+        return missing
+    if missing + 1 >= KNOWN_MISSING:
+        raise StopRun(f"{missing + 1} listed stocks in a row that {feed} served before were not found "
+                      f"(last: {item['ticker']})", strike=True)
+    return missing + 1
+
+
 # Daily bars before the minute backfill: one request brings a stock's whole daily history on the
 # plan, while its minutes take tens, so every stock's dailies (from its listing, as far as the plan
 # reaches) are in long before the backfill gets to it. At most this many stocks a run.
@@ -1055,7 +1255,7 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
     held = store.daily_from()
     todo = sorted((w for w in watched if w["asset"] == "stock" and w["ticker"] not in held and not w.get("closed_at")),
                   key=lambda w: (order.get(w["ticker"], len(order)), w["ticker"]))
-    today, done, stopped, server_fails = now.date(), 0, None, 0
+    today, done, stopped, server_fails, missing = now.date(), 0, None, 0, 0
     planner = Planner(store, feeds, now)  # the sweep's: the scores and the scheme read once for every stock
     for item in todo:
         if done >= limit:
@@ -1064,7 +1264,8 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
         if stopped:  # opened in the chart: the run's own pass takes it now, then this sweep goes on
             break
         ticker, listed = item["ticker"], item["listed_from"]
-        if refusals.paused(ticker, now):
+        if item.get("finished") or item.get("retry_on") or refusals.paused(ticker, now):
+            # The main pass owns a scheduled retry, including the first successful one.
             continue
         if not _plan(store, me, feeds, ticker, "stock", "day", max(floor, listed) if listed else floor, now, listed,
                      retired_end(item), item.get("exchange"), planner=planner):
@@ -1079,6 +1280,8 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
                 continue
             item.update(row)  # the run's own row: not checked again below
             if not listing.ok:
+                if item.get("retry_on"):
+                    missing = _count_missing(source.name, item, missing)
                 continue
             start = max(floor, listing.listed_from) if listing.listed_from else floor
             n = sync_bars(source, store, ticker, "day", start, now, me=me, feeds=feeds, fetch=item["source_ticker"],
@@ -1093,12 +1296,15 @@ def daily_first(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
         except NotHeld:  # 2.5: a manual feed's file not imported yet: no failure, nothing counted
             continue
         except SourceError as e:  # counted once, when the run's own pass asks for the symbol below
+            if _not_found(source, store, item, today, e, log):
+                server_fails, missing = 0, _count_missing(source.name, item, missing)
+                continue
             log(f"{ticker} day: {e}; left to the run's own pass")
             server_fails = _count_failure(source.name, e, server_fails)  # an outage: the run stops, not 2,000 retries
             continue
         finally:
             give_symbol(store, claim)
-        server_fails = 0
+        server_fails = missing = 0
         done += 1
         log(f"{ticker} day: {n} rows (daily bars first)")
     if done or stopped:
@@ -1182,13 +1388,26 @@ def _seconds_pending(item: dict) -> bool:
     return item.get("resolution") == "second" and item.get("seconds_from") is None
 
 
+def _history_done(row: dict, tier: Tier, floor: date) -> bool:
+    """Include rows collected before finish dates existed. A sync before the final release cannot finish it."""
+    end, synced = retired_end(row), row.get("synced_at")
+    if not end or row.get("retry_on"):
+        return False
+    if row.get("closed_at"):
+        return True
+    if not synced or synced < end or _backfilling(row, floor) or _seconds_pending(row):
+        return False
+    return frontier_ms(freshness.hours(row["source"], row["asset"]), tier, synced, "day", row.get("exchange")) >= ms(end)
+
+
 def _minutes_first(items: list[dict], floors: dict, refusals: "Refusals", now: datetime,
                    elsewhere: dict | frozenset = frozenset()) -> int:
     """Stocks still filling their minute history (those refused run after run, which may never
     finish, and those on another exchange than watched (`elsewhere`), which cannot, aside): while
     any are, no 1-second window is started, so every stock gets its whole minute history first
     (tens of requests each) before the 1-second years (a hundred and more)."""
-    return sum(1 for w in items if w["asset"] == "stock" and _backfilling(w, floors[w["asset"]])
+    return sum(1 for w in items if w["asset"] == "stock" and not _waiting(w, now.date())
+               and _backfilling(w, floors[w["asset"]])
                and not refusals.paused(w["ticker"], now) and w["ticker"] not in elsewhere)
 
 
@@ -1232,13 +1451,17 @@ def feed_needs(row: dict, tier: Tier, now: datetime) -> bool:
     in its own order, and has nothing current: one it has not visited yet does not count (SPCX
     read "next in line" for hours for Tiingo's turn, with every other feed up to date)."""
     synced, end = row.get("synced_at"), retired_end(row)
-    if row.get("closed_at"):
+    if row.get("closed_at") or _waiting(row, now.astimezone(ET).date()):
         return False
+    if row.get("retry_on"):
+        return True
     if synced is None:
         return not is_archive(row["source"])
     exchange = row.get("exchange") if row["asset"] == "stock" else None
-    return _backfilling(row, history_floor(tier, now.astimezone(ET).date(), row["asset"])) or (
-        _due(freshness.hours(row["source"], row["asset"]), tier, synced, now, 0.0, exchange) and (end is None or synced < end))
+    floor = history_floor(tier, now.astimezone(ET).date(), row["asset"])
+    if end:
+        return not _history_done(row, tier, floor)
+    return _backfilling(row, floor) or _due(freshness.hours(row["source"], row["asset"]), tier, synced, now, 0.0, exchange)
 
 
 def needs_fetch(store: Store, ticker: str, tiers: dict[str, Tier], now: datetime,
@@ -1351,7 +1574,8 @@ def _unserved_request(store: Store, source: str, now: datetime, served: dict | N
         if deferred and deferred.get(ticker, 0.0) > monotonic():
             continue
         row = next(iter(store.watchlist(source, ticker)), None)
-        if row is not None and (row.get("synced_at") is None or row["synced_at"] < req["at"]):
+        if row is not None and not _waiting(row, now.date()) and (
+                row.get("synced_at") is None or row["synced_at"] < req["at"]):
             return ticker
     return None
 
@@ -1428,6 +1652,7 @@ def request_priority(store: Store, ticker: str, now: datetime | None = None) -> 
         kept = {t: v for t, v in asked.items() if _recent(v, now)}
         return {**kept, ticker.upper(): {"at": now.isoformat(timespec="seconds"), "runs": 0}}
 
+    store.request_symbol(ticker)
     store.kv_update(PRIORITY_KEY, add, {})
 
 
@@ -1482,7 +1707,7 @@ def _next_item(pending: list[dict], store: Store, now: datetime, source: str = "
             continue
         i = next((i for i, w in enumerate(pending) if w["ticker"] == ticker), None)
         row = pending[i] if i is not None else next(iter(store.watchlist(source, ticker)), None) if source else None
-        if row is not None and (row.get("synced_at") is None or row["synced_at"] < at):
+        if row is not None and not _waiting(row, now.date()) and (row.get("synced_at") is None or row["synced_at"] < at):
             served[ticker] = at
             if i is not None:
                 pending.pop(i)
@@ -1618,7 +1843,7 @@ class Collector:
                     self._step_failed(item, e)
                     continue
                 if through:
-                    self.server_fails = 0  # a symbol went through: the feed works
+                    self.server_fails = self.missing = 0  # a symbol went through: the feed works
             self.queue.skip()
             self._after_symbols()
         except StopRun as e:
@@ -1632,6 +1857,8 @@ class Collector:
         # the daily bars first (the sweep's, and the whole-market file's), which a run that went through left out
         # ("sync b3: 0 rows saved" after "PETR4.SA day: 1 rows (daily bars first)")
         self.result.rows = max(self.result.rows, store.rows_saved - saved_before)
+        count = self.result.requests_not_sent
+        log(f"{source.name}: {count:,} request{'s' if count != 1 else ''} not sent for finished or waiting symbols")
         if only is None and not self.archival and self.result.stopped is None and is_manual(source):
             # 1.114.1: a manual feed's run through all its watched symbols went through: what was watched before it
             # began, and the sessions its plan had published then, are read (manual.watch_due)
@@ -1736,15 +1963,27 @@ class Collector:
         # order (fetch_order: watchlists, big movers, then most traded), then by ticker.
         self.refusals = refusals = Refusals(store, source.name)
         self.watched = watched = store.watchlist(source.name)
+        for w in watched:
+            ticker = w["ticker"]
+            if only is not None and ticker not in only:
+                continue
+            if only is not None and (w.get("finished") or w.get("retry_on")):
+                store.request_symbol(ticker, source.name)
+                w.update(_watch_row(store, source.name, ticker, log) or {})
+            elif w.get("retired_on") and not w.get("finished"):
+                if w.get("retry_on"):
+                    _finish(store, w, today, "not found", log)
+                elif _history_done(w, self.tier, self.floors[w["asset"]]):
+                    _finish(store, w, today, "history complete", log)
         # watchlists, then the last session's big movers, then the most traded (fetch_order)
         self.order = order = fetch_order(store, source.name, [w["ticker"] for w in watched if w["asset"] == "stock"])
         # Two passes: every stock's minute history first, most traded first; then, once none is left
         # to fill, every stock's window of 1-second bars in the same order (SECOND_HISTORY_DAYS).
         self.filling = filling = _minutes_first(watched, self.floors, refusals, now, listed_elsewhere(store, today))
-        if only is None and any(_seconds_pending(w) for w in watched):
+        seconds = sum(1 for w in watched if _seconds_pending(w) and not _waiting(w, today))
+        if only is None and seconds:
             log(f"{source.name}: minute history first ({filling:,} stocks still filling); 1-second bars after"
-                if filling else f"{source.name}: 1-second pass: "
-                f"{sum(1 for w in watched if _seconds_pending(w)):,} stocks' 1-second windows to fill")
+                if filling else f"{source.name}: 1-second pass: {seconds:,} stocks' 1-second windows to fill")
         self.served = {}  # priority requests taken this run (each once)
         self.sweep_left = DAILY_FIRST_PER_RUN if only is None and not archival and source.serves("stock") \
             and gives_days(source, me) else 0
@@ -1764,6 +2003,7 @@ class Collector:
         self.picked = picked_symbols(store, now) if self.paused_updates else set()
         self.on_lists = set(watchlist_tickers(store))  # updated through the session (history_horizon)
         self.server_fails = 0  # symbols in a row whose server failed (5xx, no answer): FETCH_FAILURES kill the feed
+        self.missing = 0  # listed stocks in a row it served before and does not find: KNOWN_MISSING do too
 
     def _step(self, item: dict, urgent: bool, at: datetime | None = None) -> bool:
         """One symbol of the run: left alone (not asked for, closed, capped this month, refused run
@@ -1774,7 +2014,7 @@ class Collector:
         (verify_fetched) and its derived frames built. `urgent`: opened in the chart (taken before
         anything else, its refresh interval not applied); `at`: this symbol's time (clock). Returns
         whether the symbol went through to the end (its bars fetched and checked: the feed works)."""
-        source, store, log, now = self.source, self.store, self.log, self.now
+        source, store, log, now, today = self.source, self.store, self.log, self.now, self.today
         only, archival, me, feeds, tier = self.only, self.archival, self.me, self.feeds, self.tier
         refusals, result = self.refusals, self.result
         at = at or self.clock()
@@ -1782,6 +2022,11 @@ class Collector:
         planner = Planner(store, feeds, now)  # this step's: the scores and the scheme read once
         synced = item.get("synced_at")
         if only is not None and ticker not in only:
+            return False
+        if _waiting(item, today):
+            refusals.clear(ticker)
+            result.skipped += 1
+            result.requests_not_sent += 1
             return False
         if archival and item.get("closed_at"):  # archive complete: never asked again
             self.closed += 1
@@ -1791,6 +2036,8 @@ class Collector:
             return False
         if archival and not source.covers(item["source_ticker"]):
             store.set_closed(source.name, ticker, now)
+            if item.get("retired_on"):
+                _finish(store, item, today, "not found", log)
             log(f"{ticker}: {source.name} has no history for it; closed")
             return False
         if archival and asset == "stock":  # a month's place only for history it can fill
@@ -1800,13 +2047,15 @@ class Collector:
                 return False
             if not gap:
                 store.set_closed(source.name, ticker, now)
+                if item.get("retired_on"):
+                    _finish(store, item, today, "history complete", log)
                 log(f"{ticker}: {source.name} has nothing to add (other feeds hold its history); closed")
                 return False
         if not _monthly_symbol(store, source.name, ticker, now, monthly_cap(source),  # Tiingo's Starter: 500 a month
                                getattr(source, "symbol_ledger", None)):
             self.capped += 1
             return False
-        if not urgent and refusals.paused(ticker, now):  # refused run after run: left alone a while
+        if not urgent and only is None and refusals.paused(ticker, now):  # refused run after run: left alone a while
             result.skipped += 1
             return False
         floor = self.floors[asset]
@@ -1817,7 +2066,8 @@ class Collector:
         exchange = item.get("exchange") if asset == "stock" else None  # a listing abroad: its own days
         horizon = at if urgent or only is not None or ticker in self.on_lists \
             else freshness.history_horizon(hours, tier, at, exchange)
-        if (only is None or self.published_only) and synced and not self.backfilling(item) and not _due(
+        if (only is None or self.published_only) and synced and not item.get("retry_on") \
+                and not self.backfilling(item) and not _due(
                 hours, tier, synced, horizon, 0.0 if urgent or only is not None else self.refresh_hours, exchange) \
                 and not _late(store, source.name, ticker, hours, tier, synced, horizon, exchange) \
                 and not _held_since(source, synced):
@@ -1826,7 +2076,8 @@ class Collector:
                 store.set_synced(source.name, ticker, at)
             result.skipped += 1
             return False
-        if (self.held_back is not None and not urgent and only is None and synced and not self.backfilling(item)
+        if (self.held_back is not None and not urgent and only is None and synced and not item.get("retry_on")
+                and not self.backfilling(item)
                 and ticker not in self.picked and now - synced < timedelta(days=UPDATES_GAP_DAYS)):
             self.held_back += 1  # updates paused: not picked, and not missing much
             result.skipped += 1
@@ -1889,7 +2140,7 @@ class Collector:
         began = int(datetime.now(timezone.utc).timestamp() * 1000)  # what this symbol's fetch stores is newer
         if asset == "future":
             try:
-                n = sync_future(source, store, item, floor, today, log)
+                n = sync_future(source, store, item, floor, today, log, result)
             except NotEntitled as e:
                 self.futures_spent += source.requests_made - spent
                 log(f"{ticker}: futures refused by your plan ({e.message}); skipped"
@@ -1910,13 +2161,18 @@ class Collector:
         elif asset == "stock":  # listing/identity checks only apply to listed securities
             listing = check_listing(source, store, item, today, log)
             if not listing.ok:
+                if item.get("finished") or item.get("retry_on"):
+                    refusals.clear(ticker)
+                    queue.end(ticker, detail=item.get("finished_reason") or f"next check {item['retry_on']}",
+                              requests=source.requests_made - spent)
+                    self.missing = _count_missing(source.name, item, self.missing)
                 return False
         else:
             check_reference(source, store, item, today, log)
             listing = Listing(True)
         item_floor = max(floor, listing.listed_from) if listing.listed_from else floor
         item = _watch_row(store, source.name, ticker, log)
-        if item is None:
+        if item is None or _waiting(item, today):
             return False
         exchange = item.get("exchange") if asset == "stock" else None
         # a retired symbol has nothing after its last listed day: only its history is filled
@@ -1959,10 +2215,6 @@ class Collector:
             return False
         refusals.clear(ticker)
         result.rows += n
-        if left_out:  # a manual feed's files not imported yet: still backfilling, so never skipped as complete
-            self.unheld.add(ticker)
-        else:
-            store.set_backfilled(source.name, ticker, item_floor)  # every span it should hold is in
         if resolution != "day" and gives_days(source, me, asset):
             try:  # official daily bars (closing auction included) for day/week/month charts
                 n_day = sync_bars(source, store, ticker, "day", item_floor, horizon, **span)
@@ -1978,9 +2230,17 @@ class Collector:
             log(f"{ticker} {resolution}: {n} rows ({source.requests_made - spent} requests)")
         queue.end(ticker, rows=n + n_day, requests=source.requests_made - spent,
                   detail=f"{resolution}: {n:,} rows" + (f", daily: {n_day:,}" if n_day else ""))
+        if item.get("retry_on"):
+            store.clear_missing(source.name, ticker)
+        if left_out:  # a manual feed's files not imported yet: still backfilling, so never skipped as complete
+            self.unheld.add(ticker)
+            if stop and item.get("backfilled_to"):
+                store.reset_backfill(source.name, ticker)
+        else:
+            store.set_backfilled(source.name, ticker, item_floor)  # every span it should hold is in
         store.set_synced(source.name, ticker, at)  # when its fetch began: anything later is asked next time
-        result.rows += self._repull(ticker, fetch, invert, asset)  # what the auditors found missing of it (1.64.0)
-        verify_fetched(source, store, ticker, asset, fetch, invert, began, me, feeds, log, exchange)
+        result.rows += self._repull(ticker, fetch, invert, asset, stop)
+        verify_fetched(source, store, ticker, asset, fetch, invert, began, me, feeds, log, exchange, stop)
         self._audit_symbol(ticker)  # the symbol still claimed: whatever of it waits in the fetch cache (1.64.0)
         _derive_symbol(store, source.name, ticker, asset, log)  # bad data checked first (baddata.py)
         if archival:
@@ -1991,11 +2251,15 @@ class Collector:
                        for ts in spans):
                 store.set_closed(source.name, ticker, now)
                 log(f"{ticker}: {source.name} archive complete; closed (not asked again)")
-        elif asset == "stock":
+        elif asset == "stock" and not stop:
             fetch_icon(source, store, ticker, log)
+        if stop and not left_out:
+            current = _watch_row(store, source.name, ticker, log)
+            if current and _history_done(current, self.tier, floor):
+                _finish(store, current, today, "history complete", log)
         return True
 
-    def _repull(self, ticker: str, fetch: str, invert: bool, asset: str) -> int:
+    def _repull(self, ticker: str, fetch: str, invert: bool, asset: str, stop: datetime | None = None) -> int:
         """What the auditors found missing of this symbol, with evidence that it should be there (auditing.repulls:
         a hole, an empty span, a bar stored with other values than its cache file's), asked of the feed again: at
         most the policy's `Re-pulls per sweep` spans in a run. Each is a pull of the fetch cache like any other, and
@@ -2008,6 +2272,10 @@ class Collector:
         saved = 0
         for want in auditing.repulls(store, source.name, ticker, self.repulls_left):
             a, b, timespan = int(want["start_ms"]), int(want["end_ms"]), want["timespan"]
+            if stop:
+                b = min(b, ms(stop))
+                if a >= b:
+                    continue
             self.repulls_left -= 1
             try:
                 with _pull(store, source.name, "recheck", log, ticker=ticker, asset=asset, timespan=timespan,
@@ -2021,6 +2289,8 @@ class Collector:
             except NotEntitled:
                 pass  # outside the plan: asked, and not to be had (the sweep then remembers it as absent)
             except SourceError as e:
+                if _missing_symbol(e):
+                    raise
                 log(f"{ticker} {timespan}: {source.name} could not be asked again for {_ms_to_date(a)} ({e}); next run")
                 continue
             asked.append(want["finding"])
@@ -2049,6 +2319,11 @@ class Collector:
         FETCH_FAILURES symbols in a row failing on its side (an outage), stop the run and kill the
         feed's fetching (StopRun with a strike)."""
         source, now = self.source, self.now
+        if _not_found(source, self.store, item, self.today, e, self.log):
+            self.refusals.clear(item["ticker"])
+            self.queue.end(item["ticker"], detail=item.get("finished_reason") or "not found")
+            self.server_fails, self.missing = 0, _count_missing(source.name, item, self.missing)
+            return
         self.log(f"{item['ticker']}: {e}; skipped this run" + self.refusals.note(item["ticker"], now, str(e)))
         self.queue.end(item["ticker"], "failed", error=str(e)[:300])
         self.server_fails = _count_failure(source.name, e, self.server_fails)
@@ -2217,7 +2492,8 @@ def market_days(source: DataSource, store: Store, me: FeedProfile, feeds: dict[s
     now = now.astimezone(ET)
     today = now.date()
     stocks = {w["ticker"].upper(): w for w in watched  # US stocks: the whole-market file is the US market's
-              if w["asset"] == "stock" and w.get("checked_at") and not w.get("closed_at") and not is_foreign(w.get("exchange"))}
+              if w["asset"] == "stock" and w.get("checked_at") and not w.get("closed_at")
+              and not w.get("finished") and not w.get("retry_on") and not is_foreign(w.get("exchange"))}
     if not stocks:
         return 0
     known = store.grouped_days(source.name)
@@ -2388,7 +2664,7 @@ def refresh_directory(source: DataSource, store: Store, today: date, log: Log = 
     read today (a manual feed's files changed: manual_directory)."""
     key = f"directory:{source.name}"
     last = store.kv_get(key)
-    if not force and last and (today - date.fromisoformat(last)).days < DIRECTORY_REFRESH_DAYS:
+    if not force and last and 0 <= (today - date.fromisoformat(last)).days < DIRECTORY_REFRESH_DAYS:
         return 0
     before = source.requests_made
     done = True
@@ -2429,23 +2705,21 @@ def _apply_listing(store: Store, source: str, kind: str, rows: list[dict], today
         log(f"directory: too many {kind} listings missing at once; none retired (checked again next run)")
     if kind != "stock":  # what follows is the watched stocks'
         return
-    watch = store.watchlist()  # read once: the fields used below are not changed by the writes
-    watched = {w["ticker"] for w in watch if w["asset"] == "stock"}
+    watched = {w["ticker"]: w["retired_on"] for w in store.watchlist() if w["asset"] == "stock"}
     for t in ch["retired"]:
-        if t in watched:
-            store.set_retired(t, today)
+        if t in watched and not watched[t]:
+            log(f"{t}: gone from {source}'s listings, still in another feed's; not marked retired")
+        elif t in watched:
             log(f"{t}: no longer listed; marked retired (its history is kept and still filled, no new data expected)")
+            for w in store.watchlist(ticker=t):
+                if w.get("retry_on"):
+                    _finish(store, w, today, "not found", log)
     for t in ch["relisted"]:
         if t in watched:
-            store.set_retired(t, None)
             log(f"{t}: listed again; retired mark cleared")
     for t in ch["reassigned"]:
         if t in watched:
             log(f"{t}: the symbol now names another instrument; its listing is re-checked on the next update")
-            for w in watch:
-                if w["ticker"] == t:
-                    store.set_listing(w["source"], t, w["listed_from"], w["figi"], None, w["name"], w["kind"],
-                                      w["exchange"])  # checked_at cleared: check_listing asks again
 
 
 def fill_directory_icons(source: DataSource, store: Store, allowance: int, today: date, log: Log = CURRENT) -> int:
@@ -2464,6 +2738,9 @@ def fill_directory_icons(source: DataSource, store: Store, allowance: int, today
                 inst = _guard_call(source.instrument, ticker, resolve_exchange=False)
                 store.set_details(source.name, ticker, inst.details or {"unavailable": "no reference record"})
             except (NotEntitled, SourceError) as e:
+                if e.status == 404 and any(_not_found(source, store, w, today, e, log)
+                                           for w in store.watchlist(source.name, ticker)):
+                    continue
                 store.save_icon(source.name, ticker, None, None, None)
                 log(f"{ticker}: details not available ({e})")
                 continue
@@ -2475,7 +2752,10 @@ def fill_directory_icons(source: DataSource, store: Store, allowance: int, today
             break
         try:
             inst = _guard_call(source.instrument, ticker, resolve_exchange=False)
-        except (NotEntitled, SourceError):
+        except (NotEntitled, SourceError) as e:
+            if e.status == 404:
+                for w in store.watchlist(source.name, ticker):
+                    _not_found(source, store, w, today, e, log)
             continue
         if inst.details:
             store.set_details(source.name, ticker, inst.details)
@@ -2490,6 +2770,8 @@ def fill_directory_icons(source: DataSource, store: Store, allowance: int, today
 def fetch_icon(source: DataSource, store: Store, ticker: str, log: Log = CURRENT) -> bool:
     """Download a stock's company icon once (one request) and keep it locally.
     Asked for only after the symbol's data is complete, so icons never delay a backfill."""
+    if any(w.get("retired_on") or w.get("retry_on") for w in store.watchlist(source.name, ticker)):
+        return False
     details = store.details(source.name, ticker)
     if not details:  # its reference record was never read: not "no logo", just not asked yet
         return False
@@ -2532,7 +2814,11 @@ def _newest_stored(store: Store, source: str, item: dict) -> tuple[datetime | No
         rolls = store.rolls(source, item["source_ticker"])
         edges = [e for e in (store.bar_edges(source, t, "minute") for t in {t for _, t in rolls}) if e]
         newest = max(e[1] for e in edges) if edges else None
-        return (datetime.fromtimestamp(newest / 1000, ET) if newest else None), (rolls[-1][1] if rolls else None)
+        ask = rolls[-1][1] if rolls else None
+        if ask and any(c["ticker"] == ask and c["state"] == "ended"
+                       for c in store.contracts(source, item["source_ticker"])):
+            ask = None
+        return (datetime.fromtimestamp(newest / 1000, ET) if newest else None), ask
     if item["resolution"] == "trades":
         r = store.trade_range(source, item["ticker"])
         return (datetime.fromtimestamp(r[1] / 1e9, ET) if r else None), item["source_ticker"]
@@ -2566,6 +2852,8 @@ def scan(
     for item in store.watchlist(name):
         if only is not None and item["ticker"] not in only:
             continue
+        if item.get("retired_on") or item.get("retry_on"):
+            continue  # only bounded historical bars or a listing retry can help
         last, ask = _newest_stored(store, name, item)
         a = freshness.assess(freshness.hours(name, item["asset"]), tier, last, now)
         row = {"ticker": item["ticker"], "asset": item["asset"], "stored": last, **a, "available": None, "new": None}
@@ -2588,6 +2876,13 @@ def scan(
             log(f"stopped: {e}")
             break
         except (NotEntitled, SourceError, NotImplementedError) as e:
+            try:
+                if isinstance(e, SourceError) and _not_found(source, store, item, now.date(), e, log):
+                    continue
+            except StopRun as stop:  # from the directory, asked whether it is still listed
+                result.stopped = str(stop)
+                log(f"stopped: {stop}")
+                break
             log(f"{item['ticker']}: could not check ({e})")
             continue
         probes += 1
@@ -2625,6 +2920,10 @@ def download_bars(
     saved = 0
     row = next(iter(store.watchlist(source.name, ticker)), None)
     asset = row["asset"] if row else "stock"
+    if row and row.get("retired_on"):
+        end = min(end, row["retired_on"])
+        if start > end:
+            return 0
     claim = take_symbol(store, asset, ticker, f"{source.name}: a download by hand")
     if claim is ELSEWHERE:  # another installation is working on it: nothing is asked twice
         log(f"{ticker}: {symbol_holder(store, asset, ticker)} is working on it; try again in a moment")

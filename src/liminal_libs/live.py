@@ -276,13 +276,16 @@ def wanted_stocks(store, now_ms: int, watchlists: bool = True) -> tuple[str, ...
     from .storage.watchlist import WatchlistStore
 
     # US stocks alone: the streams are the US market's (a listing abroad, 7203.T, has none here)
+    # and only listed ones: a stream has nothing for a retired stock, nor for one its feed does not find
     if _is_plain(store, WatchlistStore, "watchlist"):
         us = {t for t, ex in store.conn.execute(
             "SELECT DISTINCT ticker, exchange FROM watchlist WHERE ticker IN (SELECT value FROM json_each(?)) "
-            "AND (asset IS NULL OR asset='' OR asset='stock')", (json.dumps(cands),)) if not is_foreign(ex)}
+            "AND (asset IS NULL OR asset='' OR asset='stock') AND retired_on IS NULL AND retry_on IS NULL",
+            (json.dumps(cands),)) if not is_foreign(ex)}
         return tuple(t for t in cands if t in us)[:MAX_STOCKS]
     stocks = (t for t in cands
-              if any(w["asset"] == "stock" and not is_foreign(w.get("exchange")) for w in store.watchlist(ticker=t)))
+              if any(w["asset"] == "stock" and not is_foreign(w.get("exchange"))
+                     and not w.get("retired_on") and not w.get("retry_on") for w in store.watchlist(ticker=t)))
     return tuple(t for _, t in zip(range(MAX_STOCKS), stocks))
 
 

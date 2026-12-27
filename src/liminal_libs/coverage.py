@@ -245,6 +245,9 @@ class Planner:
             """Where a feed was asked and has nothing: a better-ranked feed does not stand in the way there."""
             return subtract(nothing.get(feed, []), holds.get(feed, []))
         watch = self.watch(ticker)
+        own = watch.get((me.name, ticker.upper())) or {}
+        if own.get("finished") or (own.get("retry_on") and today < own["retry_on"]):
+            return []
         if gaps and timespan in ("minute", "second"):
             # Bars are built here from ticks: where another feed holds ticks, the span is left to it. The
             # tick feed itself still downloads its own bars there, which replace the ones built from its
@@ -253,14 +256,16 @@ class Planner:
             held_ticks = [s for src, spans in store.coverage(ticker, "trades").items()
                           if src != me.name and same_market(feeds, src, me.name, asset) for s in spans]
             gaps = subtract(gaps, held_ticks)
-        if gaps:
+        # A retired stock has a finite history. Respect stored copies, but do not reserve
+        # gaps for another feed which may already have lost the symbol.
+        if gaps and not own.get("retired_on"):
             scores = self.scores
             eras = self.scheme.order(asset, timespan, me.venues.get(asset))
             mine = rank(me, (watch.get((me.name, ticker.upper())) or {}).get("resolution", "auto"), scores,
                         self.quality(me.name, asset), asset)
             for peer in feeds.values():
                 row = watch.get((peer.name, ticker.upper()))
-                if peer.name == me.name or row is None or asset not in peer.assets:
+                if peer.name == me.name or row is None or asset not in peer.assets or row.get("retry_on"):
                     continue
                 if not same_market(feeds, peer.name, me.name, asset):
                     continue  # another market's data is not a copy of this feed's

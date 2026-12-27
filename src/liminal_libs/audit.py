@@ -173,13 +173,13 @@ def _stored(store, source: str, ticker: str, timespan: str, a: int, b: int) -> l
 
 
 def audit_span(auditor, store, ticker: str, timespan: str, a: int, b: int, owner: str, reason: str,
-               log=CURRENT) -> dict | None:
+               log=CURRENT, now: datetime | None = None) -> dict | None:
     """Ask `auditor` (a source) for [a, b) of a series another feed holds and record how they agree.
     Costs the auditor's requests (usually one); stores no bars."""
-    from .collector import _guard, invert_bars
+    from .collector import _guard, _not_found, invert_bars
 
     row = next((w for w in store.watchlist(auditor.name) if w["ticker"] == ticker.upper()), None)
-    if row is None:
+    if row is None or row.get("retired_on") or row.get("retry_on"):
         return None
     lo, hi = datetime.fromtimestamp(a / 1000, ET), datetime.fromtimestamp(b / 1000, ET)
     theirs = []
@@ -187,6 +187,8 @@ def audit_span(auditor, store, ticker: str, timespan: str, a: int, b: int, owner
         for page in _guard(auditor.bar_pages(row["source_ticker"], lo, hi, timespan, asset=row["asset"])):
             theirs += [x for x in page if a <= int(x["t"]) < b]
     except (NotEntitled, SourceError) as e:
+        if _not_found(auditor, store, row, (now or datetime.now(ET)).date(), e, log):
+            return None
         log(f"audit {ticker}: {auditor.name} could not provide {lo:%Y-%m-%d %H:%M} to {hi:%H:%M} ({e})")
         return None
     if row["invert"]:
@@ -250,7 +252,8 @@ class Auditor:
     def mine(self) -> dict[str, dict]:
         """The auditing feed's watch rows by ticker, read once."""
         if self._mine is None:
-            self._mine = {w["ticker"]: w for w in self.store.watchlist(self.source.name)}
+            self._mine = {w["ticker"]: w for w in self.store.watchlist(self.source.name)
+                          if not w.get("retired_on") and not w.get("retry_on")}
         return self._mine
 
     def window(self, asset: str, timespan: str) -> tuple[int, int]:
@@ -259,7 +262,7 @@ class Auditor:
 
     def span(self, ticker: str, timespan: str, a: int, b: int, owner: str, reason: str) -> dict | None:
         """Audit [a, b) of a series `owner` holds with this feed (audit_span); the result, or None."""
-        return audit_span(self.source, self.store, ticker, timespan, a, b, owner, reason, self.log)
+        return audit_span(self.source, self.store, ticker, timespan, a, b, owner, reason, self.log, now=self.now)
 
     def run(self, queued: int = 2, random_count: int = 1, requests: int | None = None) -> int:
         """Spot-audit other feeds' data with this feed: first spans queued after their downloads, then

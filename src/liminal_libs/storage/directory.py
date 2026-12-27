@@ -53,7 +53,9 @@ class DirectoryStore:
         marks = ",".join("?" * len(tickers_types))
         return [r[0] for r in self.conn.execute(
             f"""SELECT d.ticker FROM directory d JOIN instrument_details x ON x.source=d.source AND x.ticker=d.ticker
+                LEFT JOIN watchlist w ON w.source=d.source AND w.ticker=d.ticker
                 WHERE d.source=? AND d.kind='stock' AND d.type IN ({marks}) AND x.updated_at < ?
+                AND d.retired_on IS NULL AND w.retired_on IS NULL AND w.retry_on IS NULL
                 ORDER BY x.updated_at LIMIT ?""", (source, *tickers_types, cutoff, limit))]
 
     def icon_link_changes(self, source: str) -> list[str]:
@@ -61,7 +63,11 @@ class DirectoryStore:
         out = []
         for ticker, url, data in self.conn.execute(
                 "SELECT i.ticker, i.url, x.data FROM icons i JOIN instrument_details x "
-                "ON x.source=i.source AND x.ticker=i.ticker WHERE i.source=? AND i.data IS NOT NULL", (source,)):
+                "ON x.source=i.source AND x.ticker=i.ticker "
+                "LEFT JOIN directory d ON d.source=i.source AND d.ticker=i.ticker "
+                "LEFT JOIN watchlist w ON w.source=i.source AND w.ticker=i.ticker "
+                "WHERE i.source=? AND i.data IS NOT NULL AND d.retired_on IS NULL AND w.retired_on IS NULL "
+                "AND w.retry_on IS NULL", (source,)):
             current = ((json.loads(data).get("branding") or {}).get("icon_url"))
             if current and current != url:
                 out.append(ticker)
@@ -75,6 +81,12 @@ class DirectoryStore:
     # A refresh that would retire more than this share of a kind's active listings is taken for a
     # bad answer (a venue missing from the reply), not a wave of delistings: nothing is retired.
     MAX_RETIRED_SHARE = 0.05
+    LIST_COUNTS_DAYS = 7  # a feed's list of listings not read for longer no longer says that a stock is listed
+
+    def directory_lists(self, ticker: str, since: date) -> bool:
+        """Whether a list of listings read on or after `since` has the stock."""
+        return self.conn.execute("SELECT 1 FROM directory WHERE ticker=? AND kind='stock' AND retired_on IS NULL "
+                                 "AND seen>=? LIMIT 1", (ticker.upper(), since.isoformat())).fetchone() is not None
 
     def update_directory(self, source: str, kind: str, rows: Iterable[dict], today: date) -> dict[str, list]:
         """The complete active listing of one kind (stock | future): listings are added or updated,
@@ -122,6 +134,15 @@ class DirectoryStore:
                                   [(day, source, t) for t in gone])
             self.conn.executemany("INSERT OR REPLACE INTO listing_events VALUES (?, ?, ?, ?, ?, ?)",
                                   [(source, t, kind, day, e, d) for t, e, d in events])
+            if kind == "stock":
+                # gone from this list alone, while another feed's recent list still has it: one feed's gap
+                recent = (today - timedelta(days=self.LIST_COUNTS_DAYS)).isoformat()
+                self.conn.executemany(
+                    "UPDATE watchlist SET finished_on=CASE WHEN retired_on IS NULL THEN NULL ELSE finished_on END, "
+                    "retired_on=? WHERE ticker=? AND asset='stock' AND NOT EXISTS (SELECT 1 FROM directory d "
+                    "WHERE d.ticker=watchlist.ticker AND d.kind='stock' AND d.retired_on IS NULL AND d.seen>=?)",
+                    [(day, t, recent) for t in gone])
+                self._reopen_stocks(set(out["relisted"] + out["reassigned"]))
         self._wrote()
         return out
 
@@ -192,9 +213,11 @@ class DirectoryStore:
         marks = ",".join("?" * len(types))
         sql = f"""SELECT d.ticker FROM directory d
                   LEFT JOIN icons i ON i.source=d.source AND i.ticker=d.ticker
+                  LEFT JOIN watchlist w ON w.source=d.source AND w.ticker=d.ticker
                   LEFT JOIN market_snapshot s ON s.source=d.source AND s.ticker=d.ticker
                        AND s.day=(SELECT MAX(day) FROM market_snapshot WHERE source=d.source)
                   WHERE d.source=? AND d.kind='stock' AND d.type IN ({marks}) AND i.ticker IS NULL AND d.retired_on IS NULL
+                       AND w.retired_on IS NULL AND w.retry_on IS NULL
                   ORDER BY COALESCE(s.close * s.volume, 0) DESC, d.ticker LIMIT ?"""
         return [r[0] for r in self.conn.execute(sql, [source, *types, limit])]
 

@@ -9,6 +9,12 @@
 - MongoDB is asked through one connection that stays open instead of a new one every few seconds.
 - MongoDB's log starts a new file at each start and once it passes 50 MB. The three newest old ones are kept, compressed.
 - Address lookups, live recording and data checks take less time.
+- A delisted stock is no longer asked for again and again. Each feed gives its history once, up to the last listed day,
+  or says that it does not know the stock any more, and is then finished with it. A stock listed again, a symbol given
+  to another company, or a request for the symbol by name starts it again. What was collected stays.
+- An expired futures contract is finished in the same way; its product goes on with the next contracts.
+- A stock that a feed cannot find although it is still listed is asked for again after a day, then a week, then every
+  30 days. The watchlist shows when and why a feed finished, and each run says how many symbols it left alone.
 
 ## 1.121.1 (2026-12-12)
 
