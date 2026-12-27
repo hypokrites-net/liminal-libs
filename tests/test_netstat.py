@@ -215,12 +215,17 @@ def wait_for(condition, seconds: float = 3.0) -> bool:
 
 
 @pytest.fixture(autouse=True)
-def _views(monkeypatch):
+def _views(monkeypatch, no_real_hosts):
     """Every NetstatView a test makes is closed after it, and no recording or download thread is left."""
     made: list[NetstatView] = []
     init = NetstatView.__init__
+    # The book uses its own clock to expire routes before the first reading
+    # and to date the new recording after hosts are forgotten.
+    wall = Clock(NOW)
+    monkeypatch.setattr(hostbook.book(), "clock", wall)
 
     def tracked(self, *args, **kwargs):
+        kwargs.setdefault("wall", wall)  # the globe filters by the firewall's time
         init(self, *args, **kwargs)
         made.append(self)
     monkeypatch.setattr(NetstatView, "__init__", tracked)
@@ -509,6 +514,7 @@ def test_the_hosts_are_forgotten_only_once_asked_twice_and_none_is_left(tmp_path
     assert answer["lines"] == [f"removed from {view.book.path}",
                                "recording goes on only while this plugin's Netstat or World Wide Web tab is shown"]
     assert view.book.hosts() == [] and view.book.describe()["rows"] == 0
+    assert view.book.describe()["since"] == NOW  # recording starts over now
 
 
 def test_the_forms_say_what_is_kept_and_where_and_forgetting_asks_a_second_time():
@@ -896,9 +902,17 @@ class Webbed(WorldWideWeb):
 
         def tracer(address):
             return netpath.Trace(address, (netpath.Hop(1, ROUTER, 0.5), netpath.Hop(2, address, 9.0)), True, "stand-in")
+
         self.started = []
-        return Routes(tracer=tracer, start=self.started.append, keep=self._keep_route, known=self._routed,
-                      stored=self._stored_routes)
+        return Routes(
+            tracer=tracer,
+            start=self.started.append,
+            clock=Clock(),
+            wall=Clock(NOW),
+            keep=self._keep_route,
+            known=self._routed,
+            stored=self._stored_routes,
+        )
 
     def detach(self) -> None:
         super().detach()
@@ -986,7 +1000,13 @@ def test_the_world_tab_reads_for_the_hosts_and_shows_them_when_chosen_with_no_ca
                                                      "Routes, hop by hop", "Legs waiting for a line"]
     assert fw.world_pick("port=tcp/443")["said"] == "Hosts recorded · port 443/tcp"
     assert fw.world_direction("out")["ok"] and fw.world_within("week")["ok"]
-    assert fw.world()["globe"]["showing"] == "Hosts recorded · port 443/tcp · out · seen in the last 7 days"
+    globe = fw.world()["globe"]
+    assert (
+        globe["showing"]
+        == "Hosts recorded · port 443/tcp · out · seen in the last 7 days"
+    )
+    # All three outbound hosts on 443 were just seen and must survive the filter.
+    assert sum(place["hosts"] for place in globe["origins"]) == 3
     fw.detach()
 
 
@@ -1080,6 +1100,12 @@ def test_every_connection_to_the_internet_has_its_route_traced_while_the_tab_is_
     again = fw.world()
     table = next(t for t in again["tables"] if t["title"] == "Routes")
     assert len(table["rows"]) == 3 and "3 of 3 traced, 0 waiting." in table["note"]
+    # The traces belong to this reading, even when the test runs months later.
+    fw.wall.netstat_view().book.flush()
+    addresses = [WEB, WEB2, V6WEB]
+    stored = fw._stored_routes(addresses)
+    for address in addresses:
+        assert stored[address][-1]["traced"] == NOW
     assert len(fw.started) == 1  # nothing new to trace within the hour: no second thread asked for
     fw.app_stopping()  # stopped: these routes closed and let go; a platform started again traces anew
     assert routes.closed and fw.world_routes() is not routes and not fw.world_routes().closed
@@ -1110,14 +1136,14 @@ def test_the_netstat_tab_tables_every_connection_recorded_its_who_what_when_wher
 
 
 def test_the_routes_the_hosts_database_keeps_are_handed_to_the_tabs_routes(tmp_path):
-    """1.74.1: the base's routes read the hosts database's routes back (HostBook.routes_of), here only; 1.105.0: the
-    firewall's database, asked by the World Wide Web plugin."""
+    """Even before the first socket reading, the World Wide Web tab must get a fresh route's hops back from
+    this machine's firewall (HostBook.routes_of). A plugin for another machine gets nothing."""
     fw = Webbed(tmp_path, placing=Placing())
     book = fw.wall.netstat_view().book
-    book.keep_route("81.2.69.142", NOW, True, "icmp", [{"n": 1, "address": "81.2.69.142", "ms": 9.0}], "")
+    book.keep_route(WEB, NOW, True, "icmp", [{"n": 1, "address": WEB, "ms": 9.0}], "")
     book.flush()
-    got = fw._stored_routes(["81.2.69.142"])
-    assert got["81.2.69.142"][-1]["hops"] == [{"n": 1, "address": "81.2.69.142", "ms": 9.0}]
+    got = fw._stored_routes([WEB])
+    assert got[WEB][-1]["hops"] == [{"n": 1, "address": WEB, "ms": 9.0}]
     routes = WorldWideWeb.make_world_routes(fw)
     try:
         assert routes._stored == fw._stored_routes and routes._known == fw._routed
@@ -1125,7 +1151,7 @@ def test_the_routes_the_hosts_database_keeps_are_handed_to_the_tabs_routes(tmp_p
         routes.close()
     away = Webbed(tmp_path)
     away.not_for_here = lambda: "for a Windows machine"
-    assert away._stored_routes(["81.2.69.142"]) == {}
+    assert away._stored_routes([WEB]) == {}
     fw.detach()
 
 
