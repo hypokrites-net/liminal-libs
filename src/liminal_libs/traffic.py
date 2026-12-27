@@ -419,6 +419,7 @@ class Watcher:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._opening = False
         self._last = 0.0
 
     def _alive(self) -> bool:
@@ -429,6 +430,14 @@ class Watcher:
         with self._lock:
             return self._alive()
 
+    def keep(self) -> bool:
+        """Renew an open or opening capture without ever starting one on the calling thread."""
+        with self._lock:
+            if not self._opening and not self._alive():
+                return False
+            self._last = self.clock()
+            return True
+
     def touch(self) -> bool:
         """Watching asked for: kept going, or started (its source made and opened here). True when it was already
         running, False when it started now; capture.CaptureError (or what the factory raised) when it cannot start."""
@@ -436,13 +445,26 @@ class Watcher:
             self._last = self.clock()
             if self._alive():
                 return True
-            self._begin()
-            return False
+            if self._opening:
+                return False
+            self._opening = True
+            self._stop = stop = threading.Event()
+        # Adapter discovery and opening can take much longer than a status request. A stop during
+        # either belongs to this open too, even though there isn't a reader thread to join yet.
+        try:
+            self._begin(stop)
+        finally:
+            with self._lock:
+                self._opening = False
+        return False
 
-    def _begin(self) -> None:
+    def _begin(self, stop: threading.Event) -> None:
         source = None
         try:
             source = self.source_factory()
+            if stop.is_set():
+                self._close(source)
+                return
             source.open()
         except Exception as e:
             self.error = str(e) or type(e).__name__
@@ -450,17 +472,20 @@ class Watcher:
                 self._close(source)
             raise
         self._hear(source)
-        stop = threading.Event()
         thread = threading.Thread(target=self._run, args=(source, stop), name="traffic-watcher", daemon=True)
-        self._stop, self._thread = stop, thread
-        self.error, self.started, self.stopped = "", time.time(), None
         try:
-            thread.start()
+            with self._lock:
+                if not stop.is_set():
+                    self._thread = thread
+                    self.error, self.started, self.stopped = "", time.time(), None
+                    thread.start()
+                    return
         except RuntimeError as e:  # no thread to read on: nothing is left open
             stop.set()
             self._thread, self.error, self.stopped = None, f"watching could not start: {e}", time.time()
             self._close(source)
             raise
+        self._close(source)
 
     def _due(self, stop: threading.Event) -> bool:
         """Whether watching ends now (stopped, or no touch for `timeout`); once due, it is due for good."""

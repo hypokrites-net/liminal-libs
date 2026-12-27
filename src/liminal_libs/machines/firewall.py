@@ -618,7 +618,7 @@ class Firewall(MachinePlugin):
         book = net.book
         filters = {k: q[k] for k in ("program", "proto", "port", "direction", "since") if k in q}
         if word == "describe":
-            facts = dict(book.describe() or {})
+            facts = dict(net._facts() or {})
             return _plain({**facts, "mode": net.mode(), "elsewhere": net.elsewhere(), "changes": book.changes})
         if word == "changes":
             return int(book.changes)

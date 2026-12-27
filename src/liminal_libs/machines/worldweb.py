@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from .. import sockets
@@ -76,6 +77,117 @@ _NETSTAT_LOCK = threading.Lock()  # ... and its NetstatView in the globe's mode
 # 1.104.0: the sgp4 package's licence accepted at the page, kept in the person's own store (the user's 13a), one pair
 # a version (the user, 2026-11-26: asked again per version): licence-sgp4-2.27
 SKY_LICENCE = "sgp4-{version}"
+
+# Leave time for the in-memory tables and for the caller to send them. The limits below are measured
+# from launch, so ten ports share one interval. A timeout never cancels or duplicates a live read.
+PAGE_S = 1.5
+PARTS = {
+    "connections": (0.45, "The firewall's connections are still being read."),
+    "capture": (0.40, "The traffic capture is still opening."),
+    "geoip": (0.40, "The GeoIP file is still being read."),
+    "hosts": (0.60, "The recorded hosts are still being read."),
+    "layers": (0.40, "The map layers are still being read."),
+    "refresh": (0.10, "The map updates are still being checked."),
+    "routes": (0.60, "The routes are still being read."),
+    "rules": (0.15, "The firewall's rules are still being read."),
+    "unseen": (0.10, "The firewall's packet counts are still being read."),
+    "settings": (0.25, "The globe's settings are still being read."),
+}
+
+
+def _wait(read, seconds):
+    read.done.wait(seconds)
+
+
+def _note(where, words):
+    where["note"] = " ".join(filter(None, (where.get("note"), words)))
+
+
+def _dated(where, what, at, now):
+    """A service's own timestamp takes precedence over the time its reply was received."""
+    if isinstance(at, (int, float)) and now - at > 2:
+        try:
+            stamp = world_module._iso(at)
+        except (OverflowError, OSError, ValueError):
+            stamp = "an unknown time"
+        _note(where, f"{what} read at {stamp}.")
+
+
+class _Read:
+    """One source, owned by the view until an ask picks up its answer."""
+
+    def __init__(self, view, part, key, work):
+        self.part, self.key = part, key
+        self.at, self.wall = view.clock(), view.wall()
+        self.until = time.monotonic() + PARTS[part][0]
+        self.done = threading.Event()
+        self.value = None
+        self.failed = False
+
+        def run():
+            try:
+                if not view.closed:
+                    self.value = work()
+            except Exception:  # noqa: BLE001 - a failed part never costs the other parts, or discloses its inputs
+                self.failed = True
+            finally:
+                self.done.set()
+
+        try:
+            threading.Thread(target=run, name=f"{view.name}-world-{part}", daemon=True).start()
+        except RuntimeError:
+            self.failed = True
+            self.done.set()
+
+
+class _Page:
+    """Only the first concurrent caller assembles a page. Late workers write only their own answers."""
+
+    def __init__(self, view):
+        self.view = view
+        self.until = time.monotonic() + PAGE_S
+        self.end = view.clock() + PAGE_S
+        self.pending = view.__dict__.setdefault("_pending", {})
+        self.keys = {}
+        self.notes = {}
+        self.done = threading.Event()
+        self.answer = None
+        self.person = asking_login()
+
+    def start(self, part, work, *, key=None, slot=None):
+        slot = slot or part
+        self.keys[slot] = key
+        prior = self.pending.get(slot)
+        if prior is not None and prior.done.is_set() and prior.key != key:
+            self.pending.pop(slot)
+        if slot not in self.pending and not self.view.closed:
+            self.pending[slot] = _Read(self.view, part, key, work)
+
+    def take(self, slot):
+        read = self.pending.get(slot)
+        if read is None or self.view.closed:
+            return None
+        if not read.done.is_set():
+            left = min(self.until, read.until) - time.monotonic()
+            left = min(left, self.end - self.view.clock(), PARTS[read.part][0] - (self.view.clock() - read.at))
+            if left > 0:
+                _wait(read, left)
+        if not read.done.is_set() or self.keys[slot] != read.key:
+            self.notes[slot] = PARTS[read.part][1]
+            return None
+        self.pending.pop(slot)
+        if read.failed:
+            self.notes[slot] = f"The {read.part} could not be read this time."
+            return None
+        if self.view.clock() - read.at > 2 and read.part in ("geoip", "layers", "routes", "unseen"):
+            what = {"geoip": "Traffic and places", "layers": "Map layers", "routes": "Routes",
+                    "unseen": "Packet counts"}[read.part]
+            self.notes[slot] = f"{what} read at {world_module._iso(read.wall)}."
+        return read.value
+
+    def get(self, part, work, *, key=None):
+        self.start(part, work, key=key)
+        return self.take(part)
 
 
 def sky_licence(version) -> str:
@@ -167,6 +279,7 @@ class WorldWideWeb(MachinePlugin):
             faces = {}
         found = [n for n, f in faces.items()
                  if n != self.name and isinstance(f, Mapping) and SERVES in (f.get("hooks") or ())]
+        self.__dict__["_offered"] = {n: faces[n]["hooks"] for n in found}
         named = self._named()
         return [named, *(n for n in found if n != named)] if named in found else found
 
@@ -181,6 +294,7 @@ class WorldWideWeb(MachinePlugin):
         """The socket table's reading, the serving firewall's (netstat_seen): the one chosen before while it answers,
         else each in `firewalls`' order until one does, which serves from then on. LookupError, in words, when none
         answers. Asked with no lock of this plugin held."""
+        net = self.netstat_view(make=False)
         kept = self.firewall()
         order = self.firewalls()
         tried = [kept] if kept in order else []
@@ -189,18 +303,23 @@ class WorldWideWeb(MachinePlugin):
             self.__dict__["_firewall"] = ""
         why = []
         for name in tried:
+            if net is not None and net.closed:
+                raise LookupError("the plugin was detached")
             try:
                 seen = asks.ask(self, name, SERVES)
             except Exception as e:  # noqa: BLE001 - one that refuses: the next is asked, and its words kept
                 why.append(f"{name}: {e}")
                 continue
-            if name != kept:
+            with _NETSTAT_LOCK:
+                if net is not self.netstat_view(make=False):
+                    raise LookupError("the plugin was detached")
                 self.__dict__["_firewall"] = name
-                net = self.netstat_view(make=False)
-                if net is not None:
-                    net.replaced()
+            if name != kept and net is not None:
+                net.replaced()
             return seen if isinstance(seen, Mapping) else {}
-        self.__dict__["_firewall"] = ""
+        with _NETSTAT_LOCK:
+            if net is self.netstat_view(make=False):
+                self.__dict__["_firewall"] = ""
         raise LookupError(" ".join([NO_FIREWALL, *(f"({w})" for w in why)]))
 
     def _unseen(self, view) -> str:
@@ -211,68 +330,90 @@ class WorldWideWeb(MachinePlugin):
         if not name or not address:
             return ""
         try:
-            face = dict(self.app.plugins() or {}).get(name) or {}
-            if UNSEEN_HOOK not in (face.get("hooks") or ()):
+            if UNSEEN_HOOK not in self.__dict__.get("_offered", {}).get(name, ()):
                 return ""
             said = asks.ask(self, name, UNSEEN_HOOK, address)
         except Exception:  # noqa: BLE001 - a word not had never costs the tab its page
             return ""
         return str(said or "")
 
-    def _rules(self, port: int, proto: str) -> list | None:
-        """The serving firewall's rules covering port/proto (rules_covering), kept RULES_S seconds per firewall and
-        port; None when it does not offer them or refused (kept as long, so a refusal is not asked again every two
-        seconds). Asked with no lock of this plugin held."""
-        name = self.firewall()
-        if not name:
-            return None
-        kept = self.__dict__.setdefault("_rules_kept", {})
-        at = kept.get((name, port, proto))
-        now = time.monotonic()
-        if at is not None and now - at[0] < RULES_S:
-            return at[1]
+    def _rules(self, name, port, proto):
+        """Ask for the snapshot time where offered. Older firewalls answer with a list alone."""
         try:
-            face = dict(self.app.plugins() or {}).get(name) or {}
-            said = asks.ask(self, name, RULES_HOOK, port, proto) if RULES_HOOK in (face.get("hooks") or ()) else None
-            got = [r for r in said if isinstance(r, Mapping)] if isinstance(said, list) else None
+            hooks = self.__dict__.get("_offered", {}).get(name)
+            dated = isinstance(hooks, Mapping) and "dated" in str(hooks.get(RULES_HOOK))
+            said = asks.ask(self, name, RULES_HOOK, port, proto, *([True] if dated else []))
+            at = None
+            if isinstance(said, Mapping):
+                at, said = said.get("at"), said.get("rules")
+                if said is None:
+                    return None, None  # a first snapshot still being read, never "no rule"
+            if isinstance(said, list):
+                return at, [r for r in said if isinstance(r, Mapping)]
         except Exception:  # noqa: BLE001 - rules not had never cost the tab its page
-            got = None
-        if len(kept) > 4 * RULES_PORTS:  # the ports change: the oldest let go
-            for k in sorted(kept, key=lambda k: kept[k][0])[:len(kept) - 2 * RULES_PORTS]:
-                kept.pop(k, None)
-        kept[(name, port, proto)] = (now, got)
-        return got
+            return None
+        return None
 
     def _rules_onto(self, page) -> None:
-        """Into the pick of each of the RULES_PORTS busiest ports here (Busiest ports here's details, keyed
-        here:<port>/<proto>): a section of the serving firewall's rules covering it, the ones naming it first, as the
-        firewall gives them (rules_covering). Nothing with no firewall serving or none offering them."""
-        for table in (page or {}).get("tables") or ():
-            if not isinstance(table, dict) or table.get("title") != "Busiest ports here":
+        """Start all missing ports together. Even if the busiest ports change, at most RULES_PORTS can be busy."""
+        name, view = self.firewall(), self.world_view(make=False)
+        if not name or not view or RULES_HOOK not in self.__dict__.get("_offered", {}).get(name, ()):
+            return
+        reads = getattr(view, "_asking", None) or _Page(view)
+        kept = view.__dict__.setdefault("_rules_kept", {})
+        wanted = {}
+        for table in page.get("tables") or ():
+            if table.get("title") != "Busiest ports here":
                 continue
-            asked = 0
             for d in table.get("details") or ():
                 key = str(d.get("key") or "") if isinstance(d, dict) else ""
-                if not key.startswith("here:") or asked >= RULES_PORTS:
-                    continue
                 number, _, proto = key[5:].partition("/")
-                if not number.isdigit() or proto not in ("tcp", "udp"):
+                if key.startswith("here:") and number.isdigit() and proto in ("tcp", "udp"):
+                    wanted[name, int(number), proto] = d
+                    if len(wanted) == RULES_PORTS:
+                        break
+        for slot, read in list(reads.pending.items()):
+            if read.part == "rules" and slot not in wanted and read.done.is_set():
+                reads.pending.pop(slot)
+        busy = sum(r.part == "rules" for r in reads.pending.values())
+        for slot in wanted:
+            if slot in kept and view.clock() - kept[slot][0] < RULES_S:
+                continue
+            kept.pop(slot, None)
+            if slot not in reads.pending:
+                if busy >= RULES_PORTS:
                     continue
-                asked += 1
-                rules = self._rules(int(number), proto)
-                if rules is None:
+                busy += 1
+            reads.start("rules", lambda slot=slot: self._rules(*slot), slot=slot, key=slot)
+        for slot, d in wanted.items():
+            if slot not in kept:
+                read = reads.pending.get(slot)
+                answer = reads.take(slot)
+                if read is None or slot in reads.notes:
+                    _note(d, reads.notes.pop(slot, PARTS["rules"][1]))
                     continue
-                facts = [[str(r.get("label") or r.get("name") or "a rule")[:120],
-                          " · ".join(x for x in (str(r.get("direction") or ""), str(r.get("action") or ""),
-                                                 "on" if r.get("enabled", True) else "off",
-                                                 "Liminal's" if r.get("owned") else "", str(r.get("why") or ""),
-                                                 str(r.get("program") or "")) if x)[:400]]
-                         for r in rules[:RULES_SHOWN]]
-                title = f"Firewall rules covering it ({len(rules):,}, {self.firewall()})"
-                if facts:
-                    d.setdefault("sections", []).append({"title": title, "facts": facts})
-                else:
-                    d["note"] = " ".join(x for x in (str(d.get("note") or ""), f"No rule of {self.firewall()} covers it.") if x)
+                if answer is not None and answer[1] is None:
+                    _note(d, PARTS["rules"][1])
+                    continue
+                at, rules = answer or (None, None)
+                kept[slot] = (view.clock(), at if isinstance(at, (int, float)) else read.wall, rules)
+            _, at, rules = kept[slot]
+            if rules is None:
+                continue
+            _dated(d, "Rules", at, view.wall())
+            facts = [[str(r.get("label") or r.get("name") or "a rule")[:120],
+                      " · ".join(x for x in (str(r.get("direction") or ""), str(r.get("action") or ""),
+                                             "on" if r.get("enabled", True) else "off",
+                                             "Liminal's" if r.get("owned") else "", str(r.get("why") or ""),
+                                             str(r.get("program") or "")) if x)[:400]]
+                     for r in rules[:RULES_SHOWN]]
+            if facts:
+                title = f"Firewall rules covering it ({len(rules):,}, {name})"
+                d.setdefault("sections", []).append({"title": title, "facts": facts})
+            else:
+                _note(d, f"No rule of {name} covers it.")
+        while len(kept) > 4 * RULES_PORTS:
+            kept.pop(next(iter(kept)))
 
     # -- what it offers back -----------------------------------------------------------------------------------------
     def places(self, addresses) -> dict:
@@ -485,13 +626,12 @@ class WorldWideWeb(MachinePlugin):
                 return None
         return (view or self.world_view()).setting(read)
 
-    def _geoip_keys(self, view) -> set | None:
+    def _geoip_keys(self, view, login) -> set | None:
         """1.101.0: the keys the offered sources need that the asking person's login store holds, by name alone (never
         a value); None when none is asked of anyone or the store cannot list."""
         wanted = [n for s in getattr(view, "sources", None) or () if s.offered for n in s.keys]
         if not wanted:
             return None
-        login = asking_login()
         if not keeps(login):
             return set()
         try:
@@ -879,93 +1019,151 @@ class WorldWideWeb(MachinePlugin):
 
     # -- the tab's page ------------------------------------------------------------------------------------------------
     def world(self) -> dict:
-        """The World Wide Web tab's page (apps/tabs.py), asked every two seconds while the tab is shown.
-
-        Each ask reads the socket table through the serving firewall (netstat_seen: recorded there while a tab is shown,
-        unless always) and, while the globe shows the traffic, keeps the watching going: a capture at this machine's
-        adapter, which stops by itself WORLD_TIMEOUT seconds after the last ask, and on detach. The page is what has
-        been counted: the globe with the places traffic came from and went to (placed by the GeoIP file on this
-        machine) and their routes to home, the busiest ports' charts, the ports and the places tabled, and the GeoIP
-        file's install form while none is installed; or, while it shows the hosts recorded, each program's remote hosts
-        by place, as the firewall's hosts database recorded them. With no firewall serving, the traffic captured alone,
-        and why. Always what the globe shows and the internet infrastructure's layers and data sets (NetstatView.onto).
-        1.104.0: asked by a person signed in at the page, the data sets refreshed by themselves that are due
-        (CelesTrak's orbits, every 2 hours at most) are downloaded again (NetstatView.refresh): only while the tab is
-        open. Not for this machine (not_for_here): a page saying so, and nothing started."""
+        """Answer with the independent readings that fit this poll. Concurrent asks share one assembly."""
         here = self.not_for_here()
         if here:
             return not_here_page(here)
         view = self.world_view()
-        net = self.netstat_view()
-        if self._at_the_page():  # 1.104.0: what is refreshed by itself (CelesTrak's orbits), while a person looks
-            try:
-                net.refresh()
-            except Exception:  # noqa: BLE001 - a refresh never costs the tab its page
-                pass
-        seen = net.touch()  # the firewall asked here, with no lock of this plugin held
-        alone = self.firewall() == ""
-        remotes = [r.get("remote") for r in seen.get("rows") or ()
-                   if isinstance(r, Mapping) and r.get("remote") and r.get("where") == sockets.WHERE[2]]
-        routes = self.world_routes()
+        reads = _Page(view)
+        with _WORLD_LOCK:
+            active = getattr(view, "_asking", None)
+            if active is None:
+                view._asking = reads
+        if active is not None:
+            # The GeoIP buttons depend on the asking person's settings.
+            if active.person is reads.person and active.done.wait(PAGE_S) and active.answer is not None:
+                return deepcopy(active.answer)
+            return view.page(pending="The globe is still being read.")
         try:
-            if not alone and not getattr(view, "closed", False):  # routes are kept by a firewall: none, none traced
-                routes.want(remotes)
-        except Exception:  # noqa: BLE001 - the routes never cost the tab its page
-            pass
-        attribution = dict(self.ATTRIBUTION) if isinstance(self.ATTRIBUTION, dict) and self.ATTRIBUTION else None
-        if getattr(view, "sources", None):  # 1.101.0: the places file's in use
-            attribution = (view.credits() or {}).get("places") or attribution
-        frame = {"home": self.world_home(view), "public": self.PUBLIC_DNS, "attribution": attribution,
-                 "can_install": bool(self.GEOIP_URL), "licence": self.GEOIP_LICENCE, "source": self.GEOIP_URL,
-                 "asn_source": self.GEOIP_ASN_URL, "asn_licence": self.GEOIP_ASN_LICENCE,
-                 "keys": self._geoip_keys(view)}
-        if alone and net.shows() == "hosts":  # no hosts recorded to show: the traffic, and the note says why
-            net.show("traffic")
-        page = None
-        if net.shows() == "traffic":
-            view.touch()
-            page = view.page(**frame)
-        page = net.onto(page, view, **frame)
-        failed = ""
-        try:
-            routes.onto(page, view.geoip(), remotes, index=net.index, licence=frame["licence"])
-        except Exception as e:  # noqa: BLE001 - the routes never cost the tab its page
-            failed = f"{type(e).__name__}: {e}"[:routes_module.HEAT_ERROR]
+            reads.answer = self._world_page(reads)
+            return reads.answer
         finally:
-            view.rest()
-        globe = page.get("globe") if isinstance(page, dict) else None
-        if isinstance(globe, dict):  # 1.106.0 (item 27): a heat always, an empty one where the routes failed, so the
-            # globe draws no route then, never the straight lines it draws a page without one
-            globe.setdefault("heat", [])
-            globe.setdefault("heat_by", "connections")
-            if failed:
-                globe["heat"], globe["heat_error"] = [], failed
-        self._say_heat(failed or (globe or {}).get("heat_error") or "")
-        if failed:  # the review: said on the page, where no Routes table says it
-            page["note"] = " ".join(x for x in (str(page.get("note") or ""),
-                                                f"No route is drawn this time: the routes failed ({failed}).") if x)
-        try:  # 1.74.0: the switch of the traffic's watching, its table and its form (kept through a login: with one)
-            if getattr(self, "login", None) is not None:
-                table, form = self._watch_table()
-                page.setdefault("tables", []).append(table)
-                page.setdefault("forms", []).append(form)
-        except Exception:  # noqa: BLE001 - the switch never costs the tab its page
-            pass
-        if not alone:  # Monday list item 31: a port picked is told the rules that cover it
+            with _WORLD_LOCK:
+                view._asking = None
+                reads.done.set()
+
+    def _world_page(self, reads):
+        view = reads.view
+        net, routes = self.netstat_view(), self.world_routes()
+        refresh = self._at_the_page()
+
+        def settings():
+            watch = self._watch_table() if getattr(self, "login", None) is not None else None
+            return self.world_home(view), self._geoip_keys(view, reads.person), watch, world_module.under_wsl()
+
+        reads.start("connections", net.touch)
+        reads.start("settings", settings, key=reads.person)
+        if net.shows() == "traffic" and (not view.watcher.keep() or "capture" in reads.pending):
+            reads.start("capture", view.touch)
+        seen = reads.take("connections")
+        if view.closed:
+            return view.page()
+        owner = self.firewall()
+        alone = not owner and seen is not None
+        if alone and net.shows() == "hosts":
+            net.show("traffic")
+            reads.start("capture", view.touch)
+        hosts = net.shows() == "hosts"
+        if not hosts:
+            reads.take("capture")
+        if owner:
+            reads.start("unseen", lambda: self._unseen(view), key=(owner, view.address))
+        home, keys, watch, under = reads.take("settings") or (None, None, None, None)
+
+        def placed():
+            attribution = dict(self.ATTRIBUTION or {}) or None
+            if view.sources:
+                attribution = (view.credits() or {}).get("places") or attribution
+            frame = {"home": home, "public": self.PUBLIC_DNS, "attribution": attribution,
+                     "can_install": bool(self.GEOIP_URL), "licence": self.GEOIP_LICENCE, "source": self.GEOIP_URL,
+                     "asn_source": self.GEOIP_ASN_URL, "asn_licence": self.GEOIP_ASN_LICENCE, "keys": keys}
+            if hosts:
+                try:
+                    return net._frame(view, **frame)
+                finally:
+                    view.rest()
+            return view.page(**frame)
+
+        page = reads.get("geoip", placed, key=(hosts, home, keys))
+        ready = page is not None
+        if not ready:
+            page = view.page(home=home, pending=reads.notes.pop("geoip", PARTS["geoip"][1]))
+        if view.closed:
+            return view.page()
+        if "capture" in reads.notes:
+            page["note"] = reads.notes.pop("capture")
+        if refresh:
+            reads.start("refresh", net.refresh)
+        page = net.onto(page, view if ready else None, reads=reads)
+        if refresh:
+            reads.take("refresh")
+        if view.closed:
+            return view.page()
+        globe = page["globe"]
+        remotes = [r["remote"] for r in (seen or {}).get("rows") or ()
+                   if r.get("remote") and r.get("where") == sockets.WHERE[2]]
+        reading = (seen or {}).get("reading") or {}
+        _dated(page, "Connections", reading.get("at"), view.wall())
+        if seen and seen.get("error") and owner:
+            _note(page, "The firewall could not read the connections this time.")
+        # The route worker owns its copy. It must never add to a response after it has been returned.
+        drawing = {"globe": deepcopy(globe), "tables": []}
+
+        def traced():
+            if owner:
+                routes.want(remotes)
+            if view.closed or routes.closed:
+                return None
+            try:
+                routes.onto(drawing, view.geoip() if ready else None, remotes, index=net.index if layers else None,
+                            licence=self.GEOIP_LICENCE)
+            except Exception as e:  # noqa: BLE001 - preserve the existing heat diagnostic
+                drawing["globe"]["heat_error"] = f"{type(e).__name__}: {e}"[:routes_module.HEAT_ERROR]
+            finally:
+                if ready:
+                    view.rest()
+            return drawing
+
+        layers = "layers" in globe
+        if seen is not None:
+            reads.start("routes", traced, key=(owner, net.choice(), remotes, globe.get("home")))
+        if owner:
             try:
                 self._rules_onto(page)
             except Exception:  # noqa: BLE001 - the rules never cost the tab its page
-                pass
-        words = [NO_FIREWALL] if alone else []
-        unseen = "" if alone else self._unseen(view)
+                _note(page, "The firewall's rules could not be read this time.")
+        result = reads.take("routes") if seen is not None else None
+        if not result and "routes" in reads.notes:
+            page["tables"].append({"title": routes_module.TITLE, "columns": [{"title": "Host"}],
+                                   "rows": [], "empty": reads.notes.pop("routes")})
+        if result:
+            overlay = result["globe"]
+            page["tables"].extend(result["tables"])
+            globe.update({k: v for k, v in overlay.items() if k not in globe})
+            origins = {o["id"]: o for o in overlay.get("origins", ())}
+            for origin in globe.get("origins", ()):
+                extra = origins.get(origin["id"], {})
+                origin.update({k: v for k, v in extra.items() if k not in origin})
+            failed = globe.get("heat_error") or ""
+            self._say_heat(failed)
+            if failed and not result["tables"]:
+                _note(page, f"No route is drawn this time: the routes failed ({failed}).")
+        globe.setdefault("heat", [])
+        globe.setdefault("heat_by", "connections")
+        if watch:
+            table, form = watch
+            page["tables"].append(table)
+            page.setdefault("forms", []).append(form)
+        if alone:
+            _note(page, NO_FIREWALL)
+        unseen = reads.take("unseen") if owner else ""
+        for words in reads.notes.values():
+            _note(page, words)
         if unseen:
-            words.append(unseen)
-        if words:
-            page["note"] = " ".join(x for x in (str(page.get("note") or ""), *words) if x)
-        under = world_module.under_wsl()  # inside a WSL distribution: what WSL changes for the tab
-        if under is not None and isinstance(page.get("tables"), list):
+            _note(page, unseen)
+        if under:
             page["tables"].append(under)
-        return page
+        return view.page() if view.closed else page
 
     # -- its globe's view of the hosts: a NetstatView in the globe's mode ---------------------------------------------
     def netstat_view(self, make: bool = True) -> NetstatView | None:
@@ -1096,6 +1294,7 @@ class WorldWideWeb(MachinePlugin):
             view = self.__dict__.pop("_world", None)
             routes = self.__dict__.pop("_routes", None)
         self.__dict__["_firewall"] = ""
+        self.__dict__.pop("_offered", None)
         if view is not None:
             view.close()
         if routes is not None:

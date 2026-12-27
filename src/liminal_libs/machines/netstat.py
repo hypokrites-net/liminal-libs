@@ -242,6 +242,7 @@ class _Made:
 
     choice: Choice
     at: float
+    wall: float
     changes: int
     origins: list
     local: dict
@@ -289,7 +290,10 @@ class NetstatView:
         self.refused = tuple(str(r) for r in refused or ())
         self.clock, self.wall = clock, wall
         self._lock = threading.RLock()
+        self._book_lock = threading.Lock()
         self._seen: _Seen | None = None
+        self._book_facts: dict | None = None
+        self._sets: list = []
         self._setting: tuple[float, str, str] | None = None  # (when read, the mode, words about the value read)
         self._names: tuple[float, dict] | None = None
         self._choice = Choice()
@@ -310,7 +314,7 @@ class NetstatView:
         """The hosts database: the one given, else this process's one for the data folder's file (looked up at first
         use, never made by the view itself)."""
         if self._book is None:
-            with self._lock:
+            with self._book_lock:
                 if self._book is None:
                     self._book = hostbook.book()
         return self._book
@@ -553,7 +557,8 @@ class NetstatView:
             seen = _Seen(now, seen.reading if seen else None, seen.rows if seen else [], f"{type(e).__name__}: {e}",
                          seen.count if seen else 0)
         with self._lock:
-            self._seen = seen
+            if not self.closed:
+                self._seen = seen
         return {"reading": seen.reading, "rows": seen.rows, "error": seen.error}
 
     def _take(self) -> _Seen:
@@ -778,7 +783,8 @@ class NetstatView:
 
     def _facts(self) -> dict:
         try:
-            return self.book.describe()
+            self._book_facts = self.book.describe()
+            return self._book_facts
         except Exception as e:  # noqa: BLE001 - a book that cannot say: said
             return {"path": "", "rows": 0, "hosts": 0, "programs": 0, "since": None, "last": None, "bytes": 0,
                     "cap": hostbook.CAP, "open": 0, "not_kept": 0, "cut": False, "elsewhere": "",
@@ -948,7 +954,7 @@ class NetstatView:
                 "since": self.wall() - WITHIN[c.within] if c.within else None}
 
     # -- the World Wide Web tab's page --------------------------------------------------------------------------------
-    def onto(self, page, world, **frame) -> dict:
+    def onto(self, page, world, *, reads=None, **frame) -> dict:
         """The World Wide Web tab's page given what the globe shows, its layers and their table. `page`: the traffic
         page (WorldView.page) while the globe shows the traffic; None while it shows the hosts recorded, whose frame
         (its home, its places' attribution, the GeoIP file's install) is made here from `frame` (WorldView.page's own
@@ -961,28 +967,30 @@ class NetstatView:
             globe = page.get("globe")
             if not isinstance(globe, dict):
                 globe = page["globe"] = {}
-            try:  # 1.108.0: the regions round home (the globe's own, as it draws it) and those added, before the table
-                self.index.place_regions(globe.get("home"), self.regions_added() or ())
-            except Exception:  # noqa: BLE001 - the regions never cost the tab its page
-                pass
-            try:
-                globe["layers"] = self.index.layers()
-            except Exception:  # noqa: BLE001 - a folder that cannot be read: no layer drawn, its table says why
-                globe["layers"] = []
-            globe["layer_hook"] = LAYER_HOOK
-            globe["layer_area"] = True  # 1.104.0: the hook reads a layer by area
-            sky = getattr(self, "sky", None)  # 1.104.0: the satellites, where the plugin names any
-            try:
-                told = sky.spec() if sky is not None else None
-            except Exception:  # noqa: BLE001 - the sky never costs the tab its page
-                told = None
-            if told:
-                globe["sky"] = told
+            home = globe.get("home")
+
+            def recorded():
+                try:
+                    if hosts:
+                        return self._hosts(c, world)
+                    self._place(world)
+                finally:
+                    if world is not None:
+                        world.rest()
+
+            if reads:
+                reads.start("layers", lambda: self._layers(home), key=home)
+                reads.start("hosts", recorded, key=(c, getattr(self._book, "owner", "")))
+                layers = reads.take("layers")
+                made = reads.take("hosts")
+            else:
+                layers = self._layers(home)
+                made = self._hosts(c, world) if hosts else self._place(world)
             globe["showing"] = self._showing(c)
             forms = [f for f in page.get("forms") or () if isinstance(f, dict)]
-            if hosts:
-                made = self._hosts(c, world)
-                globe.update(origins=made.origins, local=made.local, more=made.more, kinds=list(KINDS))
+            if hosts and made is not None:
+                globe.update(origins=[dict(o) for o in made.origins], local=made.local, more=made.more,
+                             kinds=list(KINDS))
                 globe["note"] = " ".join(x for x in (globe.get("note") or "", *made.notes) if x)
                 page["note"] = made.note
                 page.pop("charts", None)
@@ -991,24 +999,27 @@ class NetstatView:
                 kept = [t for t in page.get("tables") or ()
                         if isinstance(t, dict) and t.get("title") == world_module.SOURCES_TITLE]
                 tables = [self._first(c, made), *made.tables, *kept]
+                if self.wall() - made.wall > 2:
+                    globe["updated"] = world_module._iso(made.wall)
+                    page["note"] += f" Hosts read at {globe['updated']}."
             else:
+                if hosts:
+                    page["note"] = ""
+                    page.pop("watching", None)
+                    page.pop("charts", None)
+                    globe.update(origins=[], local={}, more={})
+                    page["tables"] = [t for t in page["tables"] if t.get("title") == world_module.SOURCES_TITLE]
                 tables = [self._first(c, None), *[t for t in page.get("tables") or () if isinstance(t, dict)]]
                 if (page.get("watching") or {}).get("error"):
                     page["note"] = (str(page.get("note") or "") + " Hosts recorded needs no capture: choose it under "
                                     "What the globe shows.").strip()
-            tables.append(self._infrastructure())
-            if sky is not None:  # 1.104.0: the sgp4 package offered as the data sets are, its row in their table
-                row = sky.row()
-                if row:
-                    tables[-1].setdefault("rows", []).append(row)
-                forms += sky.forms()
-            if not hosts:  # 1.68.0: the connections recorded with no place yet placed (the hosts view places its own)
-                self._place(world)
-            try:
-                forms += self.index.forms(can=True)
-                forms += self.index.region_forms(can=True)  # 1.108.0: a region added, nothing downloaded
-            except Exception:  # noqa: BLE001 - its table says why
-                pass
+            if layers is not None:
+                spec, table, offered = layers
+                globe.update(spec)
+                tables.append(table)
+                forms += offered
+            elif reads and "layers" in reads.notes:
+                tables.append(self._infrastructure(reads.notes.pop("layers")))
             page["tables"] = tables
             if forms:
                 page["forms"] = forms
@@ -1016,8 +1027,40 @@ class NetstatView:
                 page.pop("forms", None)
             return page
         finally:
-            if hosts and world is not None:
+            if hosts and world is not None and not reads:
                 world.rest()
+
+    def _layers(self, home):
+        """Read the infrastructure and sky separately from the hosts database."""
+        try:
+            self.index.place_regions(home, self.regions_added() or ())
+        except Exception:  # noqa: BLE001 - the regions never cost the tab its page
+            pass
+        spec = {"layer_hook": LAYER_HOOK, "layer_area": True, "layers": []}
+        try:
+            spec["layers"] = self.index.layers()
+            self._sets = self.index.sets()
+        except Exception:  # noqa: BLE001 - its table says why
+            self._sets = []
+        table, forms = self._infrastructure(), []
+        sky = getattr(self, "sky", None)
+        if sky is not None:
+            try:
+                told = sky.spec()
+                if told:
+                    spec["sky"] = told
+                row = sky.row()
+                if row:
+                    table.setdefault("rows", []).append(row)
+                forms += sky.forms()
+            except Exception:  # noqa: BLE001 - the sky never costs the tab its page
+                spec.pop("sky", None)
+        try:
+            forms += self.index.forms(can=True)
+            forms += self.index.region_forms(can=True)
+        except Exception:  # noqa: BLE001 - its table says why
+            pass
+        return spec, table, forms
 
     def _frame(self, world, *, home=None, public=None, attribution=None, can_install: bool = True, licence: str = "",
                source: str = "", asn_source: str = "", asn_licence: str = "", keys=None) -> dict:
@@ -1086,12 +1129,15 @@ class NetstatView:
         table["actions"] = [{"hook": PICK_HOOK, "args": ["clear"], "title": "Clear the filters"}]
         return table
 
-    def _infrastructure(self) -> dict:
-        try:
-            table = self.index.table(can=True)
-        except Exception as e:  # noqa: BLE001 - a folder that cannot be read: said
-            table = {"title": infrastructure.TITLE, "note": f"The data sets could not be read here: {e}.",
-                     "columns": [{"title": "Data set"}], "rows": []}
+    def _infrastructure(self, pending="") -> dict:
+        if not pending:
+            try:
+                table = self.index.table(can=True)
+            except Exception as e:  # noqa: BLE001 - a folder that cannot be read: said
+                pending = f"The data sets could not be read here: {e}."
+        if pending:
+            table = {"title": infrastructure.TITLE, "note": pending, "columns": [{"title": "Data set"}],
+                     "rows": [], "empty": ""}
         if self.refused:
             table["note"] = (str(table.get("note") or "") + " Left out, not read as data sets: "
                              + "; ".join(self.refused) + ".").strip()
@@ -1125,6 +1171,7 @@ class NetstatView:
         forgotten, so the hosts are placed again at the next ask, not up to STAMP_S later."""
         with self._lock:
             self._stamp = None
+            self._made = None
 
     def _place(self, world, geoip=None) -> None:
         """The internet's hosts with no place yet (or one from an older GeoIP file) looked up in the GeoIP file on this
@@ -1163,6 +1210,7 @@ class NetstatView:
         return out
 
     def _make(self, c: Choice, now: float, book: hostbook.HostBook) -> _Made:
+        wall = self.wall()
         drawn, rest = book.places(**self._filters(c), most=world_module.MAX_DRAWN)
         programs = book.programs(limit=MOST, **self._filters(c, program=False))
         portlist = book.ports(limit=MOST, **self._filters(c, port=False))
@@ -1206,10 +1254,9 @@ class NetstatView:
             note = f"No host is shown here. {facts['elsewhere']}. Each system's platform keeps its own."
         elif facts.get("problem"):
             note += f" {facts['problem']}"
-        wall = self.wall()
         tables = [self._programs_table(c, programs, every_program, wall),
                   self._ports_table(c, portlist, every_port, wall), self._hosts_table(c, hosts, wall)]
-        return _Made(choice=c, at=now, changes=book.changes, origins=origins,
+        return _Made(choice=c, at=now, wall=wall, changes=book.changes, origins=origins,
                      local={"count": local.get("connections") or 0, "bytes": 0, "hosts": local.get("hosts") or 0},
                      more=more, notes=notes, note=note, tables=tables, programs=programs, ports=portlist)
 
@@ -1360,16 +1407,14 @@ class NetstatView:
         thread runs), the hosts database (HostBook.describe, once the view used it), the data sets (Index.sets), what
         the globe shows and its filters."""
         with self._lock:
-            seen, setting, c, book = self._seen, self._setting, self._choice, self._book
+            seen, setting, c = self._seen, self._setting, self._choice
         reading = seen.reading if seen is not None else None
-        try:
-            sets = self.index.sets()
-        except Exception:  # noqa: BLE001 - a folder that cannot be read: none
-            sets = []
+        # A HostsVia.describe() here would ask a firewall, possibly behind its database writer.
+        facts = self._book_facts if self.records else getattr(self._book, "last_facts", None)
         return {"reading": None if not reading else {"at": reading.get("at"), "rows": seen.count,
                                                        "took": reading.get("took"), "system": reading.get("system")},
                 "mode": setting[1] if setting else "shown", "recording": self.recording(),
-                "book": book.describe() if book is not None else None, "sets": sets, "show": c.show,
+                "book": dict(facts) if facts else None, "sets": list(self._sets), "show": c.show,
                 "filters": {"program": c.program, "proto": c.proto, "port": c.port, "direction": c.direction,
                             "within": c.within},
                 "error": self.error or (seen.error if seen is not None else "")}

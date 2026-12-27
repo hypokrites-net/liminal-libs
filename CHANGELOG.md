@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+The World Wide Web tab now shows the traffic it already knows, names slow readings and fills them in on the next refresh.
+
 ## 1.118.3 (2026-12-07)
 
 T47b (O17): Linux appends to no log on another system's drive. The O17 probe

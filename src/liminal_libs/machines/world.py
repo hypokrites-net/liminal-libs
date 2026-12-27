@@ -74,6 +74,8 @@ RETRY_S = 15.0  # a capture that could not start is tried again after this long 
 SETTING_S = 30.0  # the home the user set is read again through the login after this long
 GEO_LOOK_S = 10.0  # while no GeoIP file is open, the folder is looked at again after this long
 HOME_RETRY_S = 900.0  # a public address the name servers did not give is asked for again after this long
+PUBLIC_S = 2.0  # after one page interval, say explicitly that the name server has not answered
+PUBLIC_WAIT = "The name server is still being asked for this network's public address."
 WINDOW_S = 600.0  # the charts' ten minutes
 MAX_SAMPLES = 400  # samples kept for the charts (one an ask: the tab is asked every few seconds)
 SAMPLE_PORTS = 16  # ports kept in one sample, the busiest
@@ -1225,13 +1227,14 @@ class WorldView:
         self._failed: float | None = None  # when that was (clock)
         self.closed = False  # close(): stopped for good, the plugin detached
         self._lock = threading.RLock()
+        self._geo_lock = threading.RLock()  # only file users serialize with opening or replacing the map
         self._halt = threading.Event()  # stop(): a public address being asked for is not kept
         self._installing = threading.Lock()
         self._cutoff: _Cutoff | None = None  # the install under way's, stopped by close()
         self._progress = ""  # how far it is, in words (the tab's note)
         self._what = ""  # 1.75.0: the file being downloaded ("GeoIP file" or "ASN file")
         self._geoip: geo.GeoIP | None = None
-        self._geo_said: dict | None = None  # the GeoIP file as last open (describe), once it was let go
+        self._geo_said: dict | None = None  # facts published by the file reader at open and close
         self._geo_looked: float | None = None
         self._public = {"address": None, "why": "", "at": None, "running": False}
         self._setting: tuple[float, object] | None = None
@@ -1248,9 +1251,15 @@ class WorldView:
         return self._folder if self._folder is not None else geo.data_folder()
 
     def _source(self):
+        if self.closed:
+            raise capture.CaptureError("the plugin was detached")
         source = self.capture_factory()
         self.address = str(getattr(source, "address", "") or "")
-        return _Watched(source, self._let_go)
+        return _Watched(source, self._watch_ended)
+
+    def _watch_ended(self):
+        if not self.closed:  # on detach close() handles cleanup, including a file still opening
+            self._let_go()
 
     # -- watching ---------------------------------------------------------------------------------------------------
     def touch(self) -> bool:
@@ -1264,14 +1273,16 @@ class WorldView:
             now = self.clock()
             if not self.watcher.running and self._failed is not None and now - self._failed < RETRY_S:
                 return False
-            try:
-                self.watcher.touch()
-            except Exception as e:  # noqa: BLE001 - no Npcap or libpcap, no right to capture, no network: said on the page
+        try:
+            self.watcher.touch()
+        except Exception as e:  # noqa: BLE001 - no Npcap or libpcap, no right to capture, no network: said on the page
+            with self._lock:
                 self.error = self.watcher.error or str(e) or type(e).__name__
-                self._failed = now
-                return False
+                self._failed = self.clock()
+            return False
+        with self._lock:
             self.error, self._failed = "", None
-            return True
+            return not self.closed and self.watcher.running
 
     @property
     def running(self) -> bool:
@@ -1304,9 +1315,11 @@ class WorldView:
     def geoip(self) -> geo.GeoIP | None:
         """The GeoIP file open for lookups: the folder's newest (looked for again every GEO_LOOK_S while none opens);
         None without one, or without maxminddb, once closed, and for a folder on another system's drive (elsewhere)."""
-        if self.elsewhere():
+        if self.closed or self.elsewhere():
             return None
-        with self._lock:
+        with self._geo_lock:
+            if self.closed:
+                return None
             if self.sources and self._geoip is not None and not self._still_usable(self._geoip):
                 self._let_go_now()  # 1.101.0: a file too old to be read let go at once, at whichever ask finds it
             if self._geoip is not None or self.closed:
@@ -1316,6 +1329,10 @@ class WorldView:
                 return None
             self._geo_looked = now
             self._geoip = self._open_chosen() if self.sources else geo.GeoIP.find(self.folder)
+            if self._geoip is not None:
+                self._geo_said = self._geoip.describe()
+                if self.closed:  # detach left cleanup to the opener
+                    self._let_go_now()
             return self._geoip
 
     # -- 1.101.0: the GeoIP sources ---------------------------------------------------------------------------------
@@ -1359,7 +1376,7 @@ class WorldView:
 
     def replaced(self) -> None:
         """The files in use changed (a use, an install, a removal): the one open let go, the folders looked at anew."""
-        with self._lock:
+        with self._geo_lock:
             self._facts.clear()
             self._let_go_now()
 
@@ -1468,8 +1485,7 @@ class WorldView:
     def credits(self) -> dict:
         """The credits of the files in use, by role ({text, url}), for the globe and the tables: the files open, else
         the ones chosen (before the first ask opens them)."""
-        with self._lock:
-            ids = dict(self._open_ids)
+        ids = dict(self._open_ids)
         if not any(ids.values()):
             ids = {role: c["source"] for role, c in self.chosen().items()}
         out = {}
@@ -1609,7 +1625,7 @@ class WorldView:
             raise ValueError(elsewhere)
         if self._installing.locked():
             raise ValueError("a GeoIP file is being downloaded: wait for it to finish")
-        with self._lock:
+        with self._geo_lock:
             self._let_go_now()
         copies = geo._copies(folder)
         left = []
@@ -1688,16 +1704,18 @@ class WorldView:
         return table, forms
 
     def _let_go(self) -> None:
-        """The GeoIP file let go, its map closed (nobody watches): opened again at the next ask that needs it. What it
-        was is kept for describe(), in the same hold as the file is let go (a map's close and a stat: on this machine,
-        and quick), so describe() never finds neither the file nor what it was."""
-        with self._lock:
+        """Release the map when idle. An opener still busy at detach closes its own late result."""
+        if not self._geo_lock.acquire(blocking=not self.closed):
+            return
+        try:
             geoip, self._geoip = self._geoip, None
             if geoip is None:
                 return
             self._geo_looked = None
             geoip.close()
             self._geo_said = geoip.describe()
+        finally:
+            self._geo_lock.release()
 
     def rest(self) -> None:
         """The GeoIP file let go again unless this view watches: for a geoip() asked outside page() (the Netstat tab's
@@ -1840,7 +1858,7 @@ class WorldView:
 
     def _installed(self, path: Path, url: str, fell_back: bool, again: bool = False) -> dict:
         """The file just put in place opened for lookups (the one open before let go), and what it is, in words."""
-        with self._lock:
+        with self._geo_lock:
             old, self._geoip, self._geo_looked = self._geoip, None, None
             if old is not None:
                 old.close()
@@ -1852,6 +1870,7 @@ class WorldView:
             if not self.closed:
                 self._geoip = geoip
         d = geoip.describe() if geoip is not None else {"file": path.name, "date": None, "size": None}
+        self._geo_said = d
         if geoip is not None and self.closed:  # detached meanwhile: nothing kept open
             geoip.close()
         facts = ", ".join(x for x in ((f"built {d['date']}" if d.get("date") else ""),
@@ -1868,7 +1887,7 @@ class WorldView:
     def _installed_asn(self, path: Path, url: str, fell_back: bool, again: bool = False) -> dict:
         """1.75.0: the ASN file just put in place, and what it is, in words. The GeoIP file open now is let go, so the
         next ask opens it again with the ASN file beside it (geo.GeoIP.find)."""
-        with self._lock:
+        with self._geo_lock:
             old, self._geoip, self._geo_looked = self._geoip, None, None
             if old is not None:
                 old.close()
@@ -1911,15 +1930,19 @@ class WorldView:
         none was given. (the address, or None meanwhile or when there is none; the words why there is none)."""
         with self._lock:
             found = self._public
+            if self.closed:
+                return None, "the plugin was detached"
             if found["address"]:
                 return found["address"], ""
             if found["running"]:
+                if self.clock() - found["started"] >= PUBLIC_S:
+                    return None, PUBLIC_WAIT
                 return None, "this network's public address is being asked for"
             if not (servers_of(public, 4) or servers_of(public, 6)):
                 return None, "no name server is named to ask for this network's public address"
             if found["at"] is not None and self.clock() - found["at"] < HOME_RETRY_S:
                 return None, found["why"] or "no public address was given"
-            found["running"] = True
+            found.update(running=True, started=self.clock())
         thread = threading.Thread(target=self._ask_public, args=(public,), name=f"{self.name or 'world'}-public-address",
                                   daemon=True)
         try:
@@ -1951,7 +1974,7 @@ class WorldView:
                     self._public.update(running=False)
                 else:
                     self._public.update(address=address or None, why="" if address else (why or "no public address was given"),
-                                        at=self.clock(), running=False)
+                                        at=self.clock(), wall=self.wall(), running=False)
 
     def _home(self, home, public, geoip) -> tuple[dict | None, str]:
         """(the globe's home, the words saying where it came from or why there is none). This network's public address is
@@ -1972,12 +1995,16 @@ class WorldView:
             return None, said + f"This machine is not placed, so no route is drawn. {yours}"
         address, why = self.public_address(public)
         if address is None:
+            if why == PUBLIC_WAIT:
+                return None, said + why
             return None, said + f"This machine is not placed yet ({why}), so no route is drawn. {yours}"
         place = geoip.lookup(address)
         if place is None or place.lat is None or place.lon is None:
             return None, said + f"The GeoIP file has no point for this network's public address, so no route is drawn. {yours}"
-        return ({"lat": place.lat, "lon": place.lon, "label": place.label or "this network"},
-                said + "Home is where the GeoIP file puts this network's public address.")
+        note = said + "Home is where the GeoIP file puts this network's public address."
+        if self.clock() - self._public["at"] > PUBLIC_S:
+            note += f" Public address read at {_iso(self._public['wall'])}."
+        return {"lat": place.lat, "lon": place.lon, "label": place.label or "this network"}, note
 
     # -- the charts' samples ---------------------------------------------------------------------------------------------
     def _sample(self, snap: dict, now: float) -> None:
@@ -2041,7 +2068,7 @@ class WorldView:
 
     # -- the page -------------------------------------------------------------------------------------------------------
     def page(self, *, home=None, public=None, attribution=None, can_install: bool = True, licence: str = "",
-             source: str = "", asn_source: str = "", asn_licence: str = "", keys=None) -> dict:
+             source: str = "", asn_source: str = "", asn_licence: str = "", keys=None, pending: str = "") -> dict:
         """The tab's page (apps/tabs.py's shape): its title and note; the globe (home, each place with its kind, count,
         bytes and ports, the local network's peers summed apart, the attribution of the places, when it was counted); the
         busiest ports here charted; the busiest ports here and elsewhere and the places, tabled; and the GeoIP file's
@@ -2060,6 +2087,8 @@ class WorldView:
         with self._lock:
             self._sample(snap, tick)
             charts = self._charts(now, tick)
+        if pending:  # the file worker is still busy: even checking the folder or offering an install would wait
+            return self._page(status, snap, now, charts, False, "", None, home, (), None, False, "", "", pending=pending)
         readable, unreadable = geo.available()
         geoip = self.geoip() if readable else None
         try:
@@ -2070,8 +2099,10 @@ class WorldView:
                 self._let_go()
 
     def _page(self, status, snap, now, charts, readable, unreadable, geoip, home, public, attribution, can_install,
-              licence, source, asn_source: str = "", asn_licence: str = "", keys=None) -> dict:
+              licence, source, asn_source: str = "", asn_licence: str = "", keys=None, pending: str = "") -> dict:
         home_spec, home_note = self._home(home, public, geoip)
+        if pending:
+            home_note = pending
         here_ports = {r["port"] for r in snap["ports"]}
         there_ports = {r["port"] for r in snap["remote_ports"]}
 
@@ -2100,15 +2131,15 @@ class WorldView:
         if geoip is not None and isinstance(attribution, Mapping) and (attribution.get("text") or attribution.get("url")):
             mark = {"text": str(attribution.get("text") or ""), "url": str(attribution.get("url") or "")}
         globe_notes = [home_note] if home_note else []
-        elsewhere = self.elsewhere()
-        if not readable:
+        elsewhere = "" if pending else self.elsewhere()
+        if not pending and not readable:
             globe_notes.append(f"Places cannot be read here: {unreadable}. Install maxminddb in the platform's Python "
                                f"({os.path.realpath(sys.executable)} -m pip install maxminddb).")
         elif elsewhere:
             globe_notes.append(f"No place is known here. {elsewhere}. Each system's platform installs a GeoIP file of its "
                                "own" + (": with this platform's data folder on this machine's own disk, the tab offers its "
                                         "install." if can_install else ". This plugin offers no GeoIP file to download."))
-        elif geoip is None:
+        elif not pending and geoip is None:
             globe_notes.append("No GeoIP file is installed, so no place is known and the globe draws none yet."
                                + (" Download… in the GeoIP sources table downloads one once you accept its licence."
                                   if self.sources else
@@ -2128,6 +2159,8 @@ class WorldView:
                             "since": _iso(snap["since"]) if snap.get("since") else None}}
         if charts is not None:
             out["charts"] = [charts]
+        if pending:
+            return out
         if self.sources:  # 1.101.0: the sources' table and its forms, in place of the two install buttons
             table, forms = self.sources_table(keys)
             out["tables"].append(table)
@@ -2276,7 +2309,7 @@ class WorldView:
         """The watching and the GeoIP file as they are now, asking nothing (for the plugin's API card): the Watcher's
         status, the address watched, why it cannot start, and the GeoIP file: the one open (its "open" true), else the
         one last open, let go while nobody watches ("open" false); None before one was open."""
-        with self._lock:
-            geoip, said = self._geoip, self._geo_said
+        # GeoIP.describe takes the reader lock and stats a file. Only its owner does that, never status.
+        said = self._geo_said
         return {"watching": self.watcher.status(), "address": self.address, "error": self.error,
-                "geoip": geoip.describe() if geoip is not None else (dict(said) if said else None)}
+                "geoip": dict(said) if said else None}
